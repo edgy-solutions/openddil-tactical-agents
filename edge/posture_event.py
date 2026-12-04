@@ -55,6 +55,8 @@ def build_transition_event(
     releasable_to: Sequence[str],
     edge_id: str,
     region_id: str,
+    *,
+    label: Optional[dict] = None,
 ) -> dict:
     if new.posture == prev.posture:
         raise ValueError("posture unchanged: no transition to emit")
@@ -77,6 +79,8 @@ def build_transition_event(
     if originator_nation:
         data["originator_nation"] = originator_nation
         data["releasable_to"] = list(releasable_to)
+        if label is not None:
+            data["label"] = label
     return {
         "specversion": "1.0",
         "id": str(uuid.uuid5(

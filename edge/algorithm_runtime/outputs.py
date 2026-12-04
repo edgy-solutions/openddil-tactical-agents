@@ -449,6 +449,21 @@ def _band_event(env: dict, payload: dict, params: Mapping, tier: str) -> dict:
         raise OutputError(f"band crossing refused: {exc!r}") from exc
 
 
+_HAS_LABEL = "label" in pb.Provenance.DESCRIPTOR.fields_by_name
+
+
+def _label_member(src: pb.EntityTelemetryEvent) -> dict | None:
+    """The source's label as the dict form the projector reads (policy, v,
+    key, body base64), or None when the proto has no field, the source set
+    none, or its key is empty. Opaque: never parsed, never logged."""
+    if not _HAS_LABEL:
+        return None
+    prov = src.provenance
+    if not prov.HasField("label") or not prov.label.key:
+        return None
+    return json_format.MessageToDict(prov.label, preserving_proto_field_name=True)
+
+
 def _transition_event(src: pb.EntityTelemetryEvent, payload: dict, tier: str) -> dict:
     """The posture transition CloudEvent, unchanged (no producer stamp): its
     labels are copied from the source record, absent stays absent."""
@@ -457,7 +472,8 @@ def _transition_event(src: pb.EntityTelemetryEvent, payload: dict, tier: str) ->
             src.asset.asset_id, SimpleNamespace(**payload["prev"]), SimpleNamespace(**payload["new"]),
             payload["deploy_signal"], payload["speed"],
             src.provenance.originator_nation, list(src.provenance.releasable_to),
-            tier, os.getenv("OPENDDIL_REGION_ID", "region-01"))
+            tier, os.getenv("OPENDDIL_REGION_ID", "region-01"),
+            label=_label_member(src))
     except ValueError as exc:
         raise OutputError(f"posture transition refused: {exc}") from exc
 
@@ -587,6 +603,9 @@ def _anomaly_event(
     if src.provenance.originator_nation:
         data["originator_nation"] = src.provenance.originator_nation
         data["releasable_to"] = list(src.provenance.releasable_to)
+        label = _label_member(src)
+        if label is not None:
+            data["label"] = label
     return {
         "specversion": "1.0",
         "id": str(uuid.uuid4()),
