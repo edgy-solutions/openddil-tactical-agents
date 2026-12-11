@@ -45,6 +45,7 @@ from the env, and the labels from the payload.
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -396,6 +397,8 @@ def build_event(
     # producer in it than the plan named.
     evt.provenance.originator_nation = src.provenance.originator_nation
     evt.provenance.releasable_to.extend(src.provenance.releasable_to)
+    if src.provenance.originator_nation:
+        _copy_label(src, evt.provenance)  # C-3, 5 December: sustainment carries the body
     # Which unit, version, resolved parameters and tier made this value
     # (ADR-0034 addendum): a consumer can tell output the current
     # configuration produced from output it did not.
@@ -450,6 +453,14 @@ def _band_event(env: dict, payload: dict, params: Mapping, tier: str) -> dict:
 
 
 _HAS_LABEL = "label" in pb.Provenance.DESCRIPTOR.fields_by_name
+
+
+def _copy_label(src: pb.EntityTelemetryEvent, dst_prov) -> None:
+    """Copy the source's label whole onto `dst_prov` when the proto has the
+    field and the source's label has a non-empty key. Opaque: never parsed,
+    verified or logged. The caller has checked the nation."""
+    if _HAS_LABEL and src.provenance.HasField("label") and src.provenance.label.key:
+        dst_prov.label.CopyFrom(src.provenance.label)
 
 
 def _label_member(src: pb.EntityTelemetryEvent) -> dict | None:
@@ -513,8 +524,11 @@ def _window_event(
     ev.provenance.region_id = os.getenv("OPENDDIL_REGION_ID", "region-01")
     ev.provenance.ingest_time.FromNanoseconds(now_ns)
     ev.provenance.classification = "U"
+    if _HAS_LABEL:
+        ev.provenance.ClearField("label")  # C-3, 5 December: only the source's label, never the window's
     if src.provenance.originator_nation:
         ev.provenance.originator_nation = src.provenance.originator_nation
+        _copy_label(src, ev.provenance)  # C-3, 5 December: windows carry the body
     if src.provenance.releasable_to:
         ev.provenance.releasable_to.extend(src.provenance.releasable_to)
     ev.provenance.producer_stamp.unit = unit
@@ -561,6 +575,18 @@ def _element_window_event(env: dict, msg: winpb.WindowedTelemetry, out: OutputDe
     ev.provenance.classification = "U"
     if msg.provenance.originator_nation:
         ev.provenance.originator_nation = msg.provenance.originator_nation
+        if _HAS_LABEL and "label" in env:  # C-3, 5 December: element windows carry the body
+            lab = env["label"]
+            if not (isinstance(lab, dict) and isinstance(lab.get("key"), str) and lab["key"]):
+                raise OutputError("element window label is malformed")
+            try:
+                body = lab.get("body")
+                if body is not None:  # ParseDict skips stray characters; be strict
+                    b = body.replace("-", "+").replace("_", "/")
+                    base64.b64decode(b + "=" * (-len(b) % 4), validate=True)
+                json_format.ParseDict(lab, ev.provenance.label)
+            except Exception:  # no value in the message
+                raise OutputError("element window label is malformed") from None
     ev.provenance.releasable_to.extend(msg.provenance.releasable_to)
     ev.window.CopyFrom(build_window_spec(
         window_start_ns=obs_ns, window_end_ns=obs_ns, sample_count=trend_samples))
