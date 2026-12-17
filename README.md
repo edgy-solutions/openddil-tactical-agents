@@ -65,6 +65,20 @@ Both current Tables (`asset_state`, declared in `algorithms/posture/unit.yaml`, 
 `prognostics_accumulators`, declared in `algorithms/wear/unit.yaml` and built by `edge/algorithm_runtime/runner.py`) point back to
 this section in their inline comments.
 
+### Redelivery fence (at-least-once)
+
+faust-edge runs Faust at its default at-least-once guarantee, so after a crash
+the Table can hold the state after input record k while the stream resumes at
+a committed offset j+1 <= k. A durable unit's record therefore carries the
+input position of the last record folded into it, in two runner-owned fields
+appended after the declared ones: `runner_input_partition` and
+`runner_input_offset` (a unit may not declare either name). The runner skips
+a record on the same partition whose offset is at or below the stored one:
+state is unchanged, and a fenced record sends nothing. The fence lives in the
+same changelog record as the state, so one write carries both and they cannot
+part. Skips are counted as `replayed_record_skipped`. A changelog value
+written before the fence existed has no fence fields and is processed.
+
 ## Changelog lag is NOT table-recovery state (READ BEFORE FILING A BUG)
 
 `rpk group describe openddil-<edge>` lists this app's changelog topics with

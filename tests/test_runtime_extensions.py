@@ -139,12 +139,20 @@ def test_posture_roles_are_not_extracted_unless_named():
 
 
 # --- the string state type ------------------------------------------------------------
+def _without_fence(value: bytes) -> bytes:
+    """The record's bytes with the runner's two fence fields (null when unset,
+    placed after the declared fields) taken out: what the retired record wrote."""
+    for name in runner.FENCE_FIELDS:
+        value = value.replace(b'"%s":null,' % name.encode(), b"")
+    return value
+
+
 def test_generated_record_is_byte_identical_to_the_retired_state_record():
     cls = runner.make_record_class(decl())
-    assert cls().dumps() == OLD_DEFAULT
+    assert _without_fence(cls().dumps()) == OLD_DEFAULT
     filled = cls(last_temp_k=1.5, posture="moving", posture_since=12.5, motion="moving", motion_since=3.0)
-    assert filled.dumps() == OLD_FILLED
-    assert cls.loads(OLD_FILLED, serializer="json").dumps() == OLD_FILLED
+    assert _without_fence(filled.dumps()) == OLD_FILLED
+    assert _without_fence(cls.loads(OLD_FILLED, serializer="json").dumps()) == OLD_FILLED
 
 
 def test_record_leaves_the_memory_field_out():

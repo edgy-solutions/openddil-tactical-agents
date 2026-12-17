@@ -45,7 +45,9 @@ class Wear(Unit):
         """Fold one kinematic observation into the accumulators, in place.
 
         No out-of-order replay protection: that is an explicit non-goal of
-        the mechanism demonstration (scripted scenarios, monotonic time)."""
+        the mechanism demonstration (scripted scenarios, monotonic time).
+        Redelivered records (at-least-once) are a different matter: the
+        runner fences them by input offset before this method is called."""
         ecef = sample["position_ecef_m"]
         pitch_deg = sample.get("pitch_deg")
         roll_deg = sample.get("roll_deg")
