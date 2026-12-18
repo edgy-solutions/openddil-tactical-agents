@@ -62,7 +62,7 @@ from openddil.telemetry.v1 import telemetry_pb2 as pb
 
 from algorithm_runtime import core, declaration, guard, loader, outputs, roles
 from algorithm_runtime.contract import Unit
-from algorithm_runtime.declaration import Declaration
+from algorithm_runtime.declaration import RESERVED_STATE_FIELDS, Declaration
 
 log = logging.getLogger("algorithm_runtime.replay")
 
@@ -148,6 +148,13 @@ def load_snapshot(paths: Iterable, decl: Declaration) -> dict[str, dict]:
         if ns != decl.state_record_namespace:
             raise ReplayInputError(
                 f"{path}: offset {_offset}: __faust.ns is {ns!r}, expected {decl.state_record_namespace!r}")
+        # The runner's input fence rides in the same record; it is optional (a
+        # value from before the fence has none) and is not unit state, so it is
+        # checked here and left out of the state dict.
+        for fence_name in RESERVED_STATE_FIELDS:
+            fv = obj.pop(fence_name, None)
+            if fv is not None and (isinstance(fv, bool) or not isinstance(fv, int)):
+                raise ReplayInputError(f"{path}: offset {_offset}: field {fence_name} is not an integer or null")
         unknown, missing = sorted(set(obj) - set(fields)), sorted(set(fields) - set(obj))
         if unknown or missing:
             raise ReplayInputError(f"{path}: offset {_offset}: unknown fields {unknown}, missing fields {missing}")
@@ -1013,7 +1020,7 @@ def _percentile(sorted_vals, q: float) -> float:
 
 
 def _measure_stream(raw_paths, decl: Declaration, synth: str | None, seed: int):
-    """(value, asset_id, record_time_ns, ts_ms) per raw record, with the
+    """(value, asset_id, record_time_ns, ts_ms, offset) per raw record, with the
     synth's values filled in when one is named. Preparation happens in the
     generator, outside the timed call. A fresh synth per pass, so both passes
     see identical values."""
@@ -1026,7 +1033,7 @@ def _measure_stream(raw_paths, decl: Declaration, synth: str | None, seed: int):
         except (ImportError, AttributeError):
             raise ReplayInputError(f"--synth: {synth}_v0 has no synth.make(seed)") from None
     envelope_in = decl.input_format == "json-envelope"
-    for _offset, ts_ms, _key, value in read_records(raw_paths):
+    for offset, ts_ms, _key, value in read_records(raw_paths):
         asset_id = ""
         if envelope_in:
             if fill is not None:
@@ -1047,13 +1054,22 @@ def _measure_stream(raw_paths, decl: Declaration, synth: str | None, seed: int):
                 asset_id = evt.asset.asset_id
             except Exception:  # noqa: BLE001 - counted by process_one
                 pass
-        yield value, asset_id, ts_ms * 1_000_000, ts_ms
+        yield value, asset_id, ts_ms * 1_000_000, ts_ms, offset
 
 
-def _encoded_len(decl: Declaration, state: dict) -> int:
+# The recordings carry no partition number, so the harness models production's
+# fence with partition 0 (the edge's input topic has one partition).
+_FENCE_PARTITION = 0
+
+
+def _encoded_len(decl: Declaration, state: dict, offset: int | None = None) -> int:
     """Bytes of the state's changelog record: compact JSON, the durable fields
-    in declaration order, then the record's namespace, as faust writes it."""
+    in declaration order, the runner's input fence (the partition and offset
+    of the last raw record folded in), then the record's namespace, as faust
+    writes it."""
     obj = {f.name: state[f.name] for f in decl.state_fields if f.persistence == "durable"}
+    obj[RESERVED_STATE_FIELDS[0]] = None if offset is None else _FENCE_PARTITION
+    obj[RESERVED_STATE_FIELDS[1]] = offset
     obj["__faust"] = {"ns": decl.state_record_namespace}
     return len(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
 
@@ -1082,6 +1098,7 @@ def measure(unit_dir: Path, decl: Declaration, params: Mapping, raw_paths, env: 
             unit = load_unit(unit_dir, decl, params)
             stream = _measure_stream(raw_paths, decl, synth, synth_seed)
             states: dict[str, dict] = {}
+            offsets: dict[str, int] = {}     # the fence: offset of the record that last set each state
             counters: Counter = Counter()
             ns_each = array("q")
             read = steps = 0
@@ -1089,7 +1106,7 @@ def measure(unit_dir: Path, decl: Declaration, params: Mapping, raw_paths, env: 
             if not timed:
                 gc.collect()
                 tracemalloc.start()
-            for value, asset_id, rt_ns, ts_ms in stream:
+            for value, asset_id, rt_ns, ts_ms, offset in stream:
                 read += 1
                 first_ts = ts_ms if first_ts is None else first_ts
                 last_ts = ts_ms
@@ -1103,6 +1120,7 @@ def measure(unit_dir: Path, decl: Declaration, params: Mapping, raw_paths, env: 
                 counters.update(c)
                 if new_state is not None:
                     states[asset_id] = new_state
+                    offsets[asset_id] = offset
                 if new_state is not None or c.get("step_failed"):
                     steps += 1
             mem = None
@@ -1111,9 +1129,9 @@ def measure(unit_dir: Path, decl: Declaration, params: Mapping, raw_paths, env: 
                 cur, peak = tracemalloc.get_traced_memory()
                 tracemalloc.stop()
                 mem = (cur, peak)
-            return states, counters, ns_each, read, steps, first_ts, last_ts, mem
+            return states, offsets, counters, ns_each, read, steps, first_ts, last_ts, mem
 
-        states, counters, ns_each, read, steps, first_ts, last_ts, _ = one_pass(True)
+        states, _offsets, counters, ns_each, read, steps, first_ts, last_ts, _ = one_pass(True)
         if steps == 0:
             raise ReplayInputError(
                 f"{decl.unit}: steps_run is 0 over {read} records ({dict(counters)}): "
@@ -1125,13 +1143,13 @@ def measure(unit_dir: Path, decl: Declaration, params: Mapping, raw_paths, env: 
         mean_ns = sum(ns_each) / len(ns_each)
         rate = read / span_s
 
-        states2, _c2, _n2, read2, steps2, _f2, _l2, mem = one_pass(False)
+        states2, offsets2, _c2, _n2, read2, steps2, _f2, _l2, mem = one_pass(False)
         if (read2, steps2) != (read, steps):
             raise ReplayInputError(f"{decl.unit}: the two passes saw different records ({read}/{steps} vs {read2}/{steps2})")
         cur, peak = mem
         assets = len(states2)
         if decl.state_persistence == "durable":
-            state_bytes = sum(_encoded_len(decl, s) for s in states2.values()) / assets
+            state_bytes = sum(_encoded_len(decl, s, offsets2.get(a)) for a, s in states2.items()) / assets
         else:
             state_bytes = cur / assets
         return {

@@ -109,6 +109,10 @@ def _refuse_unrunnable(loaded: list) -> None:
                 f"{var}={limit:g}: enable fewer units, or raise the pod's {label} limit")
 
 
+FENCE_FIELDS = declaration.RESERVED_STATE_FIELDS   # (input partition, input offset)
+REPLAYED_COUNTER = "replayed_record_skipped"
+
+
 def make_record_class(decl: declaration.Declaration) -> type:
     """The faust Record for a unit's state, from its declared fields in
     order. The namespace is the declared one so an existing changelog's
@@ -120,6 +124,11 @@ def make_record_class(decl: declaration.Declaration) -> type:
         base = {"number": float, "integer": int, "string": str}[f.type]
         annotations[f.name] = (base | None) if f.nullable else base
         body[f.name] = f.default
+    # The runner's input fence, after the declared fields. Nullable with None
+    # so a changelog value written before the fence existed still loads.
+    for fence_name in FENCE_FIELDS:
+        annotations[fence_name] = int | None
+        body[fence_name] = None
     body["__annotations__"] = annotations
     name = decl.state_record_namespace.rsplit(".", 1)[-1]
     return type(name, (faust.Record,), body,
@@ -161,9 +170,32 @@ class Wiring:
         elif kind == "element_window":
             self.last_rollup[asset_id] = outputs.element_rollup_from_payload(payload)
 
-    def process(self, raw: bytes, record_time_ns: int | None, state: dict | None = None):
+    def process(self, raw: bytes, record_time_ns: int | None, state: dict | None = None,
+                position: tuple[int, int] | None = None):
         """(new_state or None, sends). `state` is the durable record's fields
-        (None for none); a memory unit's is looked up here and kept here."""
+        (None for none); a memory unit's is looked up here and kept here.
+
+        `position` is the input record's (partition, offset). A durable
+        record carries the position of the last record folded into it; one
+        at or before that, on the same partition, was already applied (the
+        changelog write outran the offset commit before a crash) and is
+        skipped: no state change, no sends, counted as `replayed_record_skipped`.
+        The new state carries the new position in the runner's two fields."""
+        if state is not None:
+            state = dict(state)
+            stored = (state.pop(FENCE_FIELDS[0], None), state.pop(FENCE_FIELDS[1], None))
+        else:
+            stored = (None, None)
+        if (self.decl.state_persistence == "durable" and position is not None
+                and stored[0] == position[0] and stored[1] is not None and position[1] <= stored[1]):
+            _count(self.counters, {REPLAYED_COUNTER: 1})
+            return None, []
+        new_state, sends = self._process(raw, record_time_ns, state)
+        if new_state is not None and self.decl.state_persistence == "durable" and position is not None:
+            new_state = {**new_state, FENCE_FIELDS[0]: position[0], FENCE_FIELDS[1]: position[1]}
+        return new_state, sends
+
+    def _process(self, raw: bytes, record_time_ns: int | None, state: dict | None):
         memory = self.decl.state_persistence == "memory"
         mixed = not memory and bool(self.field_names)
         extra = {}
@@ -325,7 +357,7 @@ def _wire(app: faust.App, decl: declaration.Declaration, unit: Unit, params: dic
     )
     wiring = Wiring(unit, decl, window_rollup, runner._last_window, runner._last_rollup)
     runner.wirings[decl.unit] = wiring
-    names = [f.name for f in decl.state_fields if f.persistence != "memory"]
+    names = [f.name for f in decl.state_fields if f.persistence != "memory"] + list(FENCE_FIELDS)
 
     @app.agent(in_topic, name=f"algorithm.{decl.unit}")
     async def algorithm_process(stream):
@@ -336,7 +368,9 @@ def _wire(app: faust.App, decl: declaration.Declaration, unit: Unit, params: dic
                 asset_key = _asset_key(raw)
                 rec = table[asset_key] if asset_key else None
                 state = {n: getattr(rec, n) for n in names} if rec is not None else None
-                new_state, sends = wiring.process(raw, rt_ns, state)
+                msg = event.message if event is not None else None
+                position = (msg.partition, msg.offset) if msg is not None else None
+                new_state, sends = wiring.process(raw, rt_ns, state, position=position)
                 if new_state is None:
                     continue
                 table[asset_key] = record_cls(**new_state)

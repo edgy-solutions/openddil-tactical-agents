@@ -143,6 +143,8 @@ class OldEngine:
 def json_state(rec):
     d = json.loads(rec.dumps())
     d.pop("__faust")  # the namespace differs by design; the changelog test covers it
+    for name in runner.FENCE_FIELDS:   # the runner's input fence: not the engine's state
+        d.pop(name, None)
     return d
 
 
