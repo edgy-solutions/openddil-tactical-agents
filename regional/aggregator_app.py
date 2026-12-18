@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import time
 from datetime import timedelta
 from typing import Any
@@ -63,7 +64,30 @@ from severity import (
     worse_bucket,
 )
 
+# The contracts label library, vendored as byte copies (see vendor/SOURCE.md).
+# `regional/vendor` goes on the path here so the import works whether pytest
+# runs from regional/ or the app runs from the image's /app.
+_VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+if _VENDOR_DIR not in sys.path:
+    sys.path.insert(0, _VENDOR_DIR)
+from openddil_labels.policy import Policy, PolicyError, policy_from_data  # noqa: E402
+from openddil_labels.lk2 import NoKey  # noqa: E402
+from openddil_labels.pdp import label_from_body  # noqa: E402
+from openddil_labels.rollup import NO_LABEL, class_key, split_by_audience  # noqa: E402
+
 log = logging.getLogger("faust_regional.aggregator")
+
+# The label policy the rollup classes are keyed under, or None: label mode is
+# OFF and the aggregator classes by nation audience as before. Set once by
+# make_aggregator_app (see load_label_policy_from_env); tests may set it.
+_LABEL_POLICY: Policy | None = None
+
+# Reason for a contributor whose label body was declared under a policy other
+# than the active one. split_by_audience sees it as no_label.
+OTHER_POLICY = "other_policy"
+# Reason for a body under the active policy that label_from_body cannot turn
+# into an admission label (several authors, or malformed).
+NOT_ADMISSIBLE = "label_body_not_admissible"
 
 
 _LOGISTICS_SEVERITY_NAME = {
@@ -121,6 +145,93 @@ class AssetState(faust.Record, serializer="json"):
     # is not "releasable to everyone" -- see _partition_by_audience.
     originator_nation: str = ""
     releasable_to: list = []
+    # ADR-0055 label, carried per contributor (provenance.label.key / .body).
+    # "" is the unlabelled default, and what an old table entry reads as.
+    # label_body is the JSON body as text.
+    label_key: str = ""
+    label_body: str = ""
+
+
+class LabelPolicyError(Exception):
+    """The label policy could not be loaded. The message carries a reason
+    code only, never a value from a file."""
+
+
+def _no_duplicate_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("duplicate_key")
+        out[k] = v
+    return out
+
+
+def _read_json_file(path: str):
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        raise LabelPolicyError("file_unreadable") from None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise LabelPolicyError("file_not_utf8") from None
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+    except ValueError as exc:
+        code = "duplicate_key" if str(exc) == "duplicate_key" else "json_malformed"
+        raise LabelPolicyError(code) from None
+
+
+def _load_policy_file(path: str) -> Policy:
+    data = _read_json_file(path)
+    try:
+        return policy_from_data(data)
+    except PolicyError as exc:
+        raise LabelPolicyError(
+            "; ".join(f"{p.member}: {p.reason}" for p in exc.problems)) from None
+
+
+def _plain_name(x) -> bool:
+    return (isinstance(x, str) and x not in ("", ".", "..")
+            and not any(c in x for c in "/\\:\0"))
+
+
+def _load_active_from_set(path: str) -> Policy:
+    """The ACTIVE policy of the index at `path`: {"policy_set": {"active": f,
+    "no_body": f, "files": [f, ...]}}, each f a plain file name beside the
+    index. Only the active file is read."""
+    data = _read_json_file(path)
+    idx = data.get("policy_set") if isinstance(data, dict) and len(data) == 1 else None
+    if not isinstance(idx, dict) or set(idx) != {"active", "no_body", "files"}:
+        raise LabelPolicyError("policy_set_malformed")
+    files = idx["files"]
+    if (not isinstance(files, list) or not files or not all(_plain_name(f) for f in files)
+            or len(set(files)) != len(files)):
+        raise LabelPolicyError("policy_set_files_malformed")
+    for role in ("active", "no_body"):
+        if not isinstance(idx[role], str) or idx[role] not in files:
+            raise LabelPolicyError(f"policy_set_{role}_not_in_files")
+    return _load_policy_file(os.path.join(os.path.dirname(path), idx["active"]))
+
+
+def load_label_policy_from_env(environ=None) -> Policy | None:
+    """The active label policy named by the environment, or None (label mode
+    off) when neither variable is set. Both set, or an unloadable file, raises
+    LabelPolicyError. Same variables the label stamp reads."""
+    env = os.environ if environ is None else environ
+    set_path = (env.get("OPENDDIL_LABEL_POLICY_SET") or "").strip()
+    file_path = (env.get("OPENDDIL_LABEL_POLICY_FILE") or "").strip()
+    if set_path and file_path:
+        raise LabelPolicyError(
+            "OPENDDIL_LABEL_POLICY_SET and OPENDDIL_LABEL_POLICY_FILE are both set")
+    if not set_path and not file_path:
+        return None
+    try:
+        return _load_active_from_set(set_path) if set_path else _load_policy_file(file_path)
+    except LabelPolicyError as exc:
+        which = "OPENDDIL_LABEL_POLICY_SET" if set_path else "OPENDDIL_LABEL_POLICY_FILE"
+        raise LabelPolicyError(f"{which}: label policy not loaded: {exc}") from None
 
 
 def make_aggregator_app(
@@ -130,6 +241,13 @@ def make_aggregator_app(
     fan_in_topic: str,
     web_port: int,
 ) -> faust.App:
+    # Label mode is decided once, here. A bad policy stops the start: the
+    # aggregator never falls back to nation classes by mistake.
+    global _LABEL_POLICY
+    _LABEL_POLICY = load_label_policy_from_env()
+    if _LABEL_POLICY is not None:
+        log.info("aggregator(%s): label mode on, policy %s",
+                 region_id, _LABEL_POLICY.policy_id)
     app_id = f"region-{region_id}-aggregator"
     app = faust.App(
         app_id,
@@ -386,7 +504,22 @@ async def _emit_rollups(
     # over ONE class's contributors only, so no number ever contains data its
     # audience cannot see, and each partial is an ordinary labelled row.
     sent: set = set()
-    for cls, members in sorted(_partition_by_audience(snapshot).items()):
+    # Label mode (a label policy is active): classes are the full label, each
+    # keyed by its lk2 key, and `cls` below IS that key. Nation mode: the
+    # nation audience, exactly as before.
+    policy = _LABEL_POLICY
+    labels: dict = {}  # label_key -> body text, label mode only
+    if policy is not None:
+        by_label, withheld = _partition_by_label(snapshot, policy)
+        if withheld:
+            log.info("aggregator(%s): withheld %d (%s)", region_id,
+                     sum(withheld.values()),
+                     ", ".join(f"{r}={n}" for r, n in sorted(withheld.items())))
+        classes = {k: members for k, (_body, members) in by_label.items()}
+        labels = {k: _compact_json(body) for k, (body, _m) in by_label.items()}
+    else:
+        classes = _partition_by_audience(snapshot)
+    for cls, members in sorted(classes.items()):
         streams = await _emit_class(
             region_id=region_id,
             cls=cls,
@@ -395,6 +528,7 @@ async def _emit_rollups(
             out_fleet_summary=out_fleet_summary,
             out_top_factors=out_top_factors,
             out_wear_trends=out_wear_trends,
+            label_body=labels.get(cls),
         )
         sent.update(f"{stream}|{cls}" for stream in streams)
 
@@ -414,10 +548,17 @@ async def _emit_rollups(
         if key in sent:
             continue
         stream, _, cls = key.partition("|")
+        # A dict value is a label-mode partial and remembers the label it was
+        # sent under; a legacy True is a nation-mode partial. Each retires its
+        # own way, which is what makes a policy change or a mode switch clean.
+        kept = emitted[key]
+        retired_label = (kept if isinstance(kept, dict) and kept.get("body")
+                         else None)
         await _send_retirement(
             region_id=region_id,
             stream=stream,
             cls=cls,
+            retired_label=retired_label,
             now_ts=now_ts,
             out_fleet_summary=out_fleet_summary,
             out_top_factors=out_top_factors,
@@ -430,7 +571,9 @@ async def _emit_rollups(
         # A key already present is not rewritten, so the changelog only takes a
         # record when a class first appears.
         if key not in emitted:
-            emitted[key] = True
+            cls = key.partition("|")[2]
+            emitted[key] = ({"key": cls, "body": labels[cls]}
+                            if cls in labels else True)
 
 
 async def _send_retirement(
@@ -442,8 +585,11 @@ async def _send_retirement(
     out_fleet_summary,
     out_top_factors,
     out_wear_trends,
+    retired_label: dict | None = None,
 ) -> None:
-    """Overwrite one vanished (stream, class) partial with an empty row."""
+    """Overwrite one vanished (stream, class) partial with an empty row.
+    `retired_label` ({"key", "body"}) is set for a label-mode partial: the
+    retirement row carries the label it retires."""
     key = _partial_key(region_id, cls)
     if stream == "fleet":
         msg = fs_pb.RegionFleetSummary(
@@ -463,7 +609,13 @@ async def _send_retirement(
                     region_id, stream)
         return
     msg.observed_at.CopyFrom(now_ts)
-    _stamp_provenance(msg.provenance, region_id, now_ts, _class_releasable(cls))
+    if retired_label is not None:
+        _stamp_provenance(msg.provenance, region_id, now_ts,
+                          _body_releasable(retired_label["body"]),
+                          label_key=retired_label["key"],
+                          label_body=retired_label["body"])
+    else:
+        _stamp_provenance(msg.provenance, region_id, now_ts, _class_releasable(cls))
     await out.send(key=key, value=msg.SerializeToString())
 
 
@@ -482,14 +634,24 @@ async def _emit_class(
     out_fleet_summary,
     out_top_factors,
     out_wear_trends,
+    label_body: str | None = None,
 ) -> set:
     """Emit one class's partials; return the stream names actually sent
-    (a subset of {"fleet", "factors", "wear"}; fleet is always present)."""
+    (a subset of {"fleet", "factors", "wear"}; fleet is always present).
+    `label_body` is set in label mode: `cls` is then the label key and the
+    rows carry that label."""
     sent = {"fleet"}
     # The class IS the audience. A partial claims no originator -- its class
     # is who may see it, not who wrote it -- so the §4 disjunction's first
     # branch stays closed and access is decided by the class alone.
-    releasable = _class_releasable(cls)
+    # In label mode `cls` is a label key, not a nation list: release comes
+    # from the class label's nation value, and _class_releasable must not see it.
+    if label_body is not None:
+        releasable = _body_releasable(label_body)
+        stamp = {"label_key": cls, "label_body": label_body}
+    else:
+        releasable = _class_releasable(cls)
+        stamp = {}
 
     # ---- fleet summary -----------------------------------------------------
     # ADR-0044 §3: an asset with a terminal operational_status is counted in
@@ -521,7 +683,7 @@ async def _emit_class(
         asset_count=sum(counts.values()),
     )
     fs_msg.observed_at.CopyFrom(now_ts)
-    _stamp_provenance(fs_msg.provenance, region_id, now_ts, releasable)
+    _stamp_provenance(fs_msg.provenance, region_id, now_ts, releasable, **stamp)
     await out_fleet_summary.send(key=_partial_key(region_id, cls), value=fs_msg.SerializeToString())
 
     # ---- top factors -------------------------------------------------------
@@ -550,7 +712,7 @@ async def _emit_class(
             for sev_name, c in entry["severity_breakdown"].items():
                 fc.severity_breakdown[sev_name] = c
         tf_msg.observed_at.CopyFrom(now_ts)
-        _stamp_provenance(tf_msg.provenance, region_id, now_ts, releasable)
+        _stamp_provenance(tf_msg.provenance, region_id, now_ts, releasable, **stamp)
         await out_top_factors.send(key=_partial_key(region_id, cls), value=tf_msg.SerializeToString())
         sent.add("factors")
 
@@ -574,7 +736,7 @@ async def _emit_class(
             cw.mean_rul_remaining = sum(ruls) / len(ruls)
             cw.asset_count = len(ruls)
         wt_msg.observed_at.CopyFrom(now_ts)
-        _stamp_provenance(wt_msg.provenance, region_id, now_ts, releasable)
+        _stamp_provenance(wt_msg.provenance, region_id, now_ts, releasable, **stamp)
         await out_wear_trends.send(key=_partial_key(region_id, cls), value=wt_msg.SerializeToString())
         sent.add("wear")
     return sent
@@ -586,6 +748,16 @@ def _carry_labels(state, provenance) -> None:
         state.originator_nation = provenance.originator_nation
     if getattr(provenance, "releasable_to", None):
         state.releasable_to = list(provenance.releasable_to)
+    # The full label, when the record carries one. Only the proto provenance
+    # reaches here; an absent label leaves the state as it was.
+    has_label = getattr(provenance, "HasField", None)
+    if has_label is not None and provenance.HasField("label"):
+        try:
+            body = bytes(provenance.label.body).decode("utf-8")
+        except UnicodeDecodeError:
+            body = ""
+        state.label_key = provenance.label.key
+        state.label_body = body
 
 
 def _effective_audience(state) -> frozenset:
@@ -616,6 +788,83 @@ def _class_key(audience: frozenset) -> str:
     expressible rather than collapse into "no class".
     """
     return ",".join(sorted(audience))
+
+
+def _compact_json(body) -> str:
+    return json.dumps(body, sort_keys=True, separators=(",", ":"))
+
+
+def _body_releasable(body_text: str) -> list:
+    """releasable_to of a class row: the nation release list of its label
+    body (the rollup marker's `release`), sorted."""
+    try:
+        rel = json.loads(body_text)["dims"]["nation"]["release"]
+        return sorted(str(x) for x in rel)
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def _contributor_label(state, policy):
+    """(label | None, reason | None) for one contributor. label is None
+    unless the key is present and not `refused:`, the body parses, the body's
+    policy is the active one, and label_from_body accepts it. reason is
+    OTHER_POLICY or NOT_ADMISSIBLE when that is why; None otherwise (no_label)."""
+    key = getattr(state, "label_key", "") or ""
+    if not key or key.startswith("refused:"):
+        return None, None
+    try:
+        body = json.loads(state.label_body)
+    except (ValueError, TypeError):
+        return None, None
+    if not isinstance(body, dict):
+        return None, None
+    if body.get("policy") != policy.policy_id:
+        return None, OTHER_POLICY
+    label = label_from_body(body)
+    if label is None:
+        return None, NOT_ADMISSIBLE
+    return label, None
+
+
+def _partition_by_label(snapshot, policy):
+    """Label mode. Group contributors by full label under the active policy.
+
+    Returns ({label_key: (body, [(asset_id, state), ...])}, {reason: count}).
+    A contributor with no usable label forms no class and is only counted
+    (reason no_label, or other_policy for a body under another policy). A
+    class that gets no key is withheld whole (class_key_<reason>); no row is
+    ever emitted without a key. The tally holds counts, never asset ids.
+    """
+    declaration = policy.declaration
+    by_id = {}
+    contributors = []
+    apart: dict = {}
+    for asset_id, state in snapshot:
+        label, why = _contributor_label(state, policy)
+        if why:
+            apart[why] = apart.get(why, 0) + 1
+        by_id[asset_id] = state
+        contributors.append((asset_id, label))
+    split = split_by_audience(contributors, declaration)
+    withheld = dict(split.withheld_by_reason)
+    if apart:
+        # split_by_audience saw those as no_label; report them apart.
+        left = withheld.get(NO_LABEL, 0) - sum(apart.values())
+        if left > 0:
+            withheld[NO_LABEL] = left
+        else:
+            withheld.pop(NO_LABEL, None)
+        withheld.update(apart)
+    classes = {}
+    for cls in split.classes:
+        res = class_key(cls.label, declaration)
+        if isinstance(res, NoKey):
+            reason = f"class_key_{res.reason}"
+            withheld[reason] = withheld.get(reason, 0) + len(cls.members)
+            continue
+        label_key, body = res
+        classes[label_key] = (body, [(a, by_id[a]) for a in cls.members])
+    return classes, withheld
 
 
 def _partial_key(region_id: str, cls: str) -> str:
@@ -658,7 +907,9 @@ def _partition_by_audience(snapshot) -> dict:
 
 
 def _stamp_provenance(provenance, region_id: str, now_ts: Timestamp,
-                      releasable_to: list | None = None) -> None:
+                      releasable_to: list | None = None, *,
+                      label_key: str | None = None,
+                      label_body: str | None = None) -> None:
     provenance.producer_id = "regional-aggregator"
     provenance.region_id = region_id
     provenance.ingest_time.CopyFrom(now_ts)
@@ -686,3 +937,13 @@ def _stamp_provenance(provenance, region_id: str, now_ts: Timestamp,
     if releasable_to is not None:
         del provenance.releasable_to[:]
         provenance.releasable_to.extend(releasable_to)
+
+    # Label mode: the class row carries its label. The body is the compact
+    # JSON the key was computed from; the policy id is read from it.
+    if label_key is not None and label_body is not None:
+        body = json.loads(label_body)
+        provenance.label.policy = str(body.get("policy") or "")
+        provenance.label.v = int(body.get("v") or 2)
+        provenance.label.key = label_key
+        provenance.label.body = label_body.encode("utf-8")
+        provenance.label_declared_under = provenance.label.policy
