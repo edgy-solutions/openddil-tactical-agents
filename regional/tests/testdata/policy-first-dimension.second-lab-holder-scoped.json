@@ -1,0 +1,40 @@
+{
+  "policy": {
+    "id": "urn:oid:2.25.202596141409218652962742680103443204499",
+    "policy_identifier": "second-lab first-dimension",
+    "exports_4774": false,
+    "review_period": null,
+    "supersedes": null,
+    "declared_by": "nation-steward",
+    "declared_at": "2026-12-19T04:31:36Z",
+    "reason": "adds data_rights_holder to the nation rule",
+    "dimensions": [
+      {
+        "name": "nation",
+        "type": "permissive",
+        "author": true,
+        "vocabulary": [
+          "ATL",
+          "BDR"
+        ],
+        "owner": "nation-steward",
+        "widen_roles": []
+      },
+      {
+        "name": "data_rights_holder",
+        "type": "restrictive",
+        "author": false,
+        "vocabulary": [
+          "H1"
+        ],
+        "owner": "rights-steward",
+        "widen_roles": [
+          "rights-steward"
+        ],
+        "holder_widen_roles": [
+          "holder-steward"
+        ]
+      }
+    ]
+  }
+}

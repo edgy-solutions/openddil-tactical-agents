@@ -2,7 +2,7 @@
 
 - Repo: openddil-contracts
 - Path: lib/python/openddil_labels/
-- Commit: ee5bd3b on branch `feat/holder-scoped-widening-on-site-door` (not yet pushed).
+- Commit: ee5bd3b on branch `feat/holder-scoped-widening-on-site-door` (contracts PR #85, pushed, not yet merged).
 
 Byte copies, taken with `git show ee5bd3b:<path>`. Do not edit here; change the
 library and re-copy.
