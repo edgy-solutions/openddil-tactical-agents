@@ -349,11 +349,18 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
     state.cm_lifecycle = int(envelope_json.get("lifecycle") or 0)
     state.last_updated_ns = int(time.time() * 1_000_000_000)
     state.last_source_edge_id = envelope_json.get("edge_id") or state.last_source_edge_id
-    prov = envelope_json.get("provenance") or {}
-    if prov.get("originator_nation"):
-        state.originator_nation = str(prov["originator_nation"])
-    if prov.get("releasable_to"):
-        state.releasable_to = [str(x) for x in prov["releasable_to"]]
+    # cm-service puts the nation pair at the TOP level of asset-cm-state;
+    # `provenance` is an older shape, read only when neither key is there.
+    # An unlabelled row sends "" and [] (never null), so only a non-empty
+    # nation labels the row. For a labelled row `[]` is a real value
+    # (released to no other nation) and replaces the earlier list.
+    pair = envelope_json
+    if "originator_nation" not in pair and "releasable_to" not in pair:
+        pair = envelope_json.get("provenance") or {}
+    nation = pair.get("originator_nation")
+    if isinstance(nation, str) and nation:
+        state.originator_nation = nation
+        state.releasable_to = [str(x) for x in (pair.get("releasable_to") or [])]
     assets_latest[asset_id] = state
 
 
