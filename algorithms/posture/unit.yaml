@@ -51,7 +51,7 @@ measured:
   date: "2026-11-09"
   recording: "second lab, rev 30, t0 2026-11-08T02:12:42Z, through the 02:23Z pull"
   basis: recorded
-  host: "lane 03 dev host, not the edge node; python 3.11.1"
+  host: "a development host, not the edge node; python 3.11.1"
   records: 157689
   assets: 9
   rate_per_s: 1.799
