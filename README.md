@@ -21,6 +21,27 @@ We use two distinct processing frameworks, mapped to specific tactical needs:
 
 > **Note:** The demo orchestration, Toxiproxy network simulation, and React UIs are located in the `openddil-demo` repository.
 
+## Running a unit on Quix Streams
+
+A declared algorithm unit runs on Quix Streams in its own process, beside the
+Faust host. The unit, its declaration and its outputs are the same on both; only
+the host differs. element_bands is the first unit to run this way.
+
+- **Entry point and image:** `edge/quix_edge.py`, built by `edge/quix/Dockerfile`
+  (published as `quix-edge`, by the `build-quix-edge` job in `docker-build.yml`).
+- **Env:** `KAFKA_BROKERS`, `OPENDDIL_EDGE_ID`, `ALGORITHMS_ENABLED`,
+  `ALGORITHMS_DIR`, `ALGORITHM_PARAMS_JSON`, `ALGORITHMS_MEMORY_LIMIT_MI` and
+  `ALGORITHMS_CPU_LIMIT_M`, read as the Faust host reads them.
+  `ALGORITHMS_ENABLED` names the units this process runs. To move a unit, drop
+  it from the Faust process's list and add it to this one's; a unit on both
+  hosts writes its outputs twice.
+- **Consumer group:** `openddil-quix-<OPENDDIL_EDGE_ID>`, reading from the
+  earliest offset when the group has none, as the Faust host does.
+- **State is memory-only for now.** A restart starts each unit empty. A unit
+  declaring durable or mixed state, or one that needs the windows-topic
+  coordination (`window` and `element_window` outputs), is refused at startup,
+  naming the unit.
+
 ## Dynamic Configuration
 
 The tactical agents use a data-driven architecture powered by Pydantic. 
