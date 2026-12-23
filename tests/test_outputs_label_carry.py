@@ -131,3 +131,45 @@ def test_nothing_is_logged(caplog):
     text = caplog.text
     assert BODY.decode() not in text and HEX not in text and "H1" not in text
     assert base64.b64encode(BODY).decode() not in text
+
+
+def test_no_label_field_logs_one_line_at_start_and_none_per_record(monkeypatch, caplog):
+    monkeypatch.setattr(outputs, "_HAS_LABEL", False)
+    caplog.set_level(logging.DEBUG)
+    outputs._note_label_support()
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+    assert "Provenance.label" in caplog.records[0].getMessage()
+    caplog.clear()
+    for _ in range(5):
+        anomaly(src(label=False))
+        transition(src(label=False))
+    assert caplog.records == []
+
+
+def test_a_proto_with_the_field_logs_nothing_at_start(monkeypatch, caplog):
+    monkeypatch.setattr(outputs, "_HAS_LABEL", True)
+    caplog.set_level(logging.DEBUG)
+    outputs._note_label_support()
+    assert caplog.records == []
+
+
+@needs_label
+@pytest.mark.parametrize("build", [anomaly, transition])
+def test_label_with_v_zero_has_no_v_member(build):
+    # proto3 leaves a zero out of the dict form: the member has no "v".
+    # The reader must treat a missing v as 0.
+    e = src(label=True)
+    e.provenance.label.v = 0
+    lab = build(e)["data"]["label"]
+    assert "v" not in lab
+    assert set(lab) == {"policy", "key", "body"}
+
+
+@needs_label
+@pytest.mark.parametrize("build", [anomaly, transition])
+def test_label_with_a_nation_and_an_empty_body_is_carried_without_a_body(build):
+    e = src(label=True)
+    e.provenance.label.body = b""
+    data = build(e)["data"]
+    assert data["label"] == {"policy": POLICY, "v": 2, "key": KEY}
+    assert data["originator_nation"] == "NNN"

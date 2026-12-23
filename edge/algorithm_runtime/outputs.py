@@ -452,6 +452,17 @@ def _band_event(env: dict, payload: dict, params: Mapping, tier: str) -> dict:
 _HAS_LABEL = "label" in pb.Provenance.DESCRIPTOR.fields_by_name
 
 
+def _note_label_support() -> None:
+    """One line at import when the proto has no Provenance.label: every event
+    goes out without a label body, and nothing per record says so."""
+    if not _HAS_LABEL:
+        log.warning("the telemetry proto has no Provenance.label: events carry no label body "
+                    "(rebuild against a contracts version with field 11)")
+
+
+_note_label_support()
+
+
 def _label_member(src: pb.EntityTelemetryEvent) -> dict | None:
     """The source's label as the dict form the projector reads (policy, v,
     key, body base64), or None when the proto has no field, the source set
