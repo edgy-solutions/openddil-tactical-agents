@@ -284,7 +284,10 @@ id, no label, no other fact about the contributors left out.
   whole number is left out, and the log gets one error line with the number
   of counts left out, the number left out so far in this process, and
   nothing else about them (`... %d withheld counts left out of the tally
-  (not a positive whole number); %d so far`).
+  (not a positive whole number); %d so far`). The "so far" number counts
+  every time a count was left out since the process started: an entry that
+  stays bad is counted again at every sweep, so it is not the number of bad
+  entries.
 - **Sending.** A tally goes through the same send as a class row. A tally the
   producer refuses, a delivery that fails and a delivery nobody reports are
   counted and logged as for a class row, under stream `tally` with the rollup

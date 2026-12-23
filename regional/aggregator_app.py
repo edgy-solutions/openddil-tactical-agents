@@ -854,7 +854,9 @@ _TALLY_OUTPUT_ORDER = ("fleet", "factors", "wear")
 # for. In process memory only; never cleared.
 _TALLY_SENT: set = set()
 # Counts left out of a tally since the process started. In the log and in the
-# process only; no reader.
+# process only; no reader. A tally is built for each output at every sweep,
+# each from its own map, so an entry that stays bad is counted again at every
+# sweep: this says how often a count was left out, not how many entries are bad.
 _TALLY_COUNTS_LEFT_OUT: dict = {"counts": 0}
 # A reason name in the tally: a fixed lower-case word, never built from data.
 _REASON_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")

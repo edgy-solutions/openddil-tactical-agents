@@ -117,8 +117,9 @@ class _Rig:
 @pytest.fixture(autouse=True)
 def _label_mode():
     agg._LABEL_POLICY = _policy(POLICY_A)
+    # The shared fixture in conftest.py clears the tally state.
     for name in ("_ROWS_NOT_SENT", "_ROWS_DELIVERY_UNKNOWN", "_ROW_PENDING",
-                 "_EARLIER_ENTRY_LOGGED", "_TALLY_SENT"):
+                 "_EARLIER_ENTRY_LOGGED"):
         getattr(agg, name).clear()
     yield
     agg._LABEL_POLICY = None
@@ -568,7 +569,6 @@ def test_counts_that_are_not_positive_whole_numbers_are_left_out_and_logged(capl
 
 
 def test_the_left_out_count_keeps_running_across_sweeps(caplog):
-    agg._TALLY_COUNTS_LEFT_OUT["counts"] = 0
     with caplog.at_level(logging.ERROR, logger="faust_regional.aggregator"):
         agg._tally_reasons({"a_reason": 0, "b_reason": -1})
         agg._tally_reasons({"c_reason": "3"})
