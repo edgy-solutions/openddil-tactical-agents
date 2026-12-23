@@ -155,8 +155,8 @@ class AssetState(faust.Record, serializer="json"):
     labels: dict = {}
     # The single label and nation pair that entries written before the slots
     # carry. They stay declared so those entries still load. Nothing reads or
-    # writes them any more; an old entry is withheld from each output until
-    # that output's inputs send again.
+    # writes them any more; an old entry is withheld from each output, under
+    # earlier_entry_<input>, until that input sends again.
     originator_nation: str = ""
     releasable_to: list = []
     label_key: str = ""
@@ -407,7 +407,15 @@ async def _apply_derived_sustainment(env, assets_latest) -> None:
     if not asset_id:
         return
     state = assets_latest[asset_id]
-    wear = dict(state.sustainment_wear or {})
+    # Wear goes out under the label of the record it arrived under. When this
+    # record would write a different slot, what is stored came in under
+    # another label (or none) and is dropped, not carried into this slot.
+    slot = _provenance_slot(ete.provenance)
+    stored = dict(state.sustainment_wear or {})
+    if stored and (state.labels or {}).get("sustainment") != slot:
+        _wear_dropped(len(stored))
+        stored = {}
+    wear = stored
     components = ete.sustainment.wear.components
     for comp_id, wear_state in components.items():
         rul = wear_state.remaining_useful_life
@@ -560,16 +568,13 @@ async def _emit_rollups(
     for output, emit, topic in emitters:
         if policy is not None:
             by_label, withheld = _partition_by_label(snapshot, policy, output)
-            if withheld:
-                log.info("aggregator(%s): %s withheld %d (%s)", region_id,
-                         output, sum(withheld.values()),
-                         ", ".join(f"{r}={n}"
-                                   for r, n in sorted(withheld.items())))
+            _log_withheld(region_id, output, withheld)
             classes = {k: members for k, (_body, members) in by_label.items()}
             for k, (body, _m) in by_label.items():
                 labels[k] = _compact_json(body)
         else:
-            classes = _partition_by_audience(snapshot, output)
+            classes, withheld = _partition_by_audience(snapshot, output)
+            _log_withheld(region_id, output, withheld)
         for cls, members in sorted(classes.items()):
             if await emit(region_id=region_id, cls=cls, members=members,
                           now_ts=now_ts, out=topic,
@@ -744,6 +749,50 @@ def _count_unreported_rows() -> None:
         elif pending.cancelled():
             _row_delivery_unknown(slot[0], slot[1], slot[2], size, entries,
                                   "delivery_cancelled")
+
+
+# Stored wear dropped because a sustainment record arrived under a different
+# label slot: records dropped, and components in them, since start.
+_WEAR_DROPPED: dict = {"records": 0, "components": 0}
+
+
+def _wear_dropped(components: int) -> None:
+    _WEAR_DROPPED["records"] += 1
+    _WEAR_DROPPED["components"] += components
+    log.info("aggregator: wear state dropped at a sustainment label change "
+             "(%d components; %d drops so far)", components,
+             _WEAR_DROPPED["records"])
+
+# The earlier_entry_ tally last logged for each (region_id, output).
+_EARLIER_ENTRY_LOGGED: dict = {}
+_EARLIER_PREFIX = "earlier_entry_"
+
+
+def _log_withheld(region_id: str, output: str, withheld: dict) -> None:
+    """Log one output's withheld tally. The ordinary reasons are logged each
+    sweep. The earlier_entry_ reasons have a line of their own, written only
+    when that output's tally differs from the one last written."""
+    ordinary = {r: n for r, n in withheld.items()
+                if not r.startswith(_EARLIER_PREFIX)}
+    earlier = {r: n for r, n in withheld.items()
+               if r.startswith(_EARLIER_PREFIX)}
+    if ordinary:
+        log.info("aggregator(%s): %s withheld %d (%s)", region_id, output,
+                 sum(ordinary.values()),
+                 ", ".join(f"{r}={n}" for r, n in sorted(ordinary.items())))
+    key = (region_id, output)
+    if earlier == _EARLIER_ENTRY_LOGGED.get(key, {}):
+        return
+    if earlier:
+        _EARLIER_ENTRY_LOGGED[key] = earlier
+        log.info("aggregator(%s): %s withheld %d written before per-input "
+                 "labels (%s); each stays withheld until that input sends "
+                 "again", region_id, output, sum(earlier.values()),
+                 ", ".join(f"{r}={n}" for r, n in sorted(earlier.items())))
+    else:
+        _EARLIER_ENTRY_LOGGED.pop(key, None)
+        log.info("aggregator(%s): %s holds no entry written before per-input "
+                 "labels any more", region_id, output)
 
 
 def _row_not_sent(region_id: str, stream: str, cls: str, size: int,
@@ -992,10 +1041,9 @@ def _set_slot(state, name: str, key: str, body: str, nation: str,
     state.labels = slots
 
 
-def _carry_labels(state, input_name: str, provenance) -> None:
-    """Write `input_name`'s slot from a record's provenance. The slot
-    describes this record only: a record with no label or no nation leaves
-    an empty value there, and the earlier value is not kept."""
+def _provenance_slot(provenance) -> dict:
+    """The slot a record's provenance describes: key, body, nation, release.
+    The one place that reads a provenance for a slot."""
     nation = getattr(provenance, "originator_nation", "") or ""
     release = list(getattr(provenance, "releasable_to", None) or [])
     key = body = ""
@@ -1007,7 +1055,16 @@ def _carry_labels(state, input_name: str, provenance) -> None:
         except UnicodeDecodeError:
             body = ""
         key = provenance.label.key
-    _set_slot(state, input_name, key, body, nation, release)
+    return {"key": key, "body": body, "nation": nation, "release": release}
+
+
+def _carry_labels(state, input_name: str, provenance) -> None:
+    """Write `input_name`'s slot from a record's provenance. The slot
+    describes this record only: a record with no label or no nation leaves
+    an empty value there, and the earlier value is not kept."""
+    slot = _provenance_slot(provenance)
+    _set_slot(state, input_name, slot["key"], slot["body"], slot["nation"],
+              slot["release"])
 
 
 def _slot_audience(slot) -> frozenset:
@@ -1078,8 +1135,9 @@ def _output_inputs(state, output: str) -> list:
 
     fleet reads the operational claim alone once the asset has a terminal
     status, and logistics and CM before that; factors read logistics; wear
-    reads sustainment. A wear row accumulates across sustainment records and
-    is classed by the latest record's label."""
+    reads sustainment. A wear row holds only what arrived under the current
+    sustainment label: stored wear is dropped when a record arrives under a
+    different slot (see _apply_derived_sustainment)."""
     if output == "fleet":
         names = (["claim"] if state.operational_status != ""
                  else ["logistics", "cm"])
@@ -1088,6 +1146,16 @@ def _output_inputs(state, output: str) -> list:
     else:
         names = ["sustainment"]
     return [n for n in names if _seen(state, n)]
+
+
+def _earlier_entry_reason(state, names) -> str | None:
+    """`earlier_entry_<name>` for the first of `names` that holds data but has
+    no slot (an entry written before the slots), else None."""
+    slots = state.labels or {}
+    for name in names:
+        if name not in slots:
+            return f"{_EARLIER_PREFIX}{name}"
+    return None
 
 
 def _slot_label(state, name: str, policy):
@@ -1114,10 +1182,16 @@ def _output_label(state, output: str, policy):
     """(label | None, reason | None) of one asset for one output. One usable
     label is that label; two are combined by high_water. The first input that
     fails decides the reason. A fleet asset with no seen input is `no_input`;
-    for the other outputs the caller has already left such an asset out."""
+    for the other outputs the caller has already left such an asset out.
+    The library returns None from high_water only for a label that does not
+    validate, which _slot_label has already refused, so `high_water_failed`
+    is a guard."""
     names = _output_inputs(state, output)
     if not names:
         return None, ("no_input" if output == "fleet" else None)
+    early = _earlier_entry_reason(state, names)
+    if early:
+        return None, early
     labels = []
     for name in names:
         label, why = _slot_label(state, name, policy)
@@ -1183,7 +1257,7 @@ def _partial_key(region_id: str, cls: str) -> str:
     return region_id + "|" + cls
 
 
-def _partition_by_audience(snapshot, output: str) -> dict:
+def _partition_by_audience(snapshot, output: str):
     """Group contributors into equivalence classes of effective audience.
 
     WHY PARTITION RATHER THAN INTERSECT. One row per region cannot express
@@ -1203,11 +1277,21 @@ def _partition_by_audience(snapshot, output: str) -> dict:
     class. The overlap predicate then works unchanged, with no
     aggregate-specific access logic anywhere -- the trade is more rows, every
     one of them ordinary.
+
+    Returns ({class key: [(asset_id, state), ...]}, {reason: count}). An
+    entry written before the slots has data for an input and no slot for it;
+    it is in no class and is counted under earlier_entry_<input>. The tally
+    holds counts, never asset ids.
     """
     buckets: dict = {}
+    withheld: dict = {}
     for asset_id, state in snapshot:
         names = _output_inputs(state, output)
         if not names and output != "fleet":
+            continue
+        reason = _earlier_entry_reason(state, names)
+        if reason:
+            withheld[reason] = withheld.get(reason, 0) + 1
             continue
         slots = state.labels or {}
         audience = None
@@ -1217,7 +1301,7 @@ def _partition_by_audience(snapshot, output: str) -> dict:
         # A fleet asset with no seen input is in the empty class.
         buckets.setdefault(_class_key(audience or frozenset()), []).append(
             (asset_id, state))
-    return buckets
+    return buckets, withheld
 
 
 def _stamp_provenance(provenance, region_id: str, now_ts: Timestamp,

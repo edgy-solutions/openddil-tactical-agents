@@ -219,7 +219,7 @@ def test_entry_with_old_single_fields_is_withheld_until_its_input_sends_again():
     snapshot = list(r.assets.items())
     for output in ("fleet", "factors"):
         classes, tally = agg._partition_by_label(snapshot, pol, output)
-        assert classes == {} and tally == {"input_unlabelled_logistics": 1}
+        assert classes == {} and tally == {"earlier_entry_logistics": 1}
     r.sweep()
     assert not (r.fleet.sent or r.factors.sent or r.wear.sent)
     agg._carry_labels(old, "logistics", _prov(_dims()))
