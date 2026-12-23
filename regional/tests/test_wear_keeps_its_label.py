@@ -391,6 +391,10 @@ def test_old_class_wear_row_is_retired_once_after_a_drop():
 
 
 def test_a_replayed_older_record_drops_the_newer_wear_again(caplog):
+    """"Older" here means older by arrival only: the third record is the
+    first one sent again. The sustainment path reads no time from a record
+    to compare, so a record older by its own clock that arrives last is
+    treated the same way as any other record with another label."""
     _reset()
     agg._LABEL_POLICY = _policy(POLICY_A)
     r = _Rig()
