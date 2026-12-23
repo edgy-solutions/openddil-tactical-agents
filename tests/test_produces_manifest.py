@@ -225,3 +225,114 @@ def test_declared_unit_outputs_and_changelogs_are_in_the_manifest(monkeypatch):
 def test_manifest_covers_exactly_both_images():
     assert {w["image"] for w in MANIFEST.values()} == {"openddil/faust-edge", "openddil/faust-regional"}
     assert set(MANIFEST) == {"faust-edge", "faust-regional"}
+
+
+# The regional aggregator's rollup rows all go out through one helper,
+# `_send_row(out, ...)`, whose send call cannot be resolved (the topic is an
+# argument) and so carries hand-written `# produces:` notes. This ties the
+# notes to the callers: every topic a caller can hand in must be noted, and
+# every note must be a topic some caller hands in.
+_HELPER = "_send_row"
+
+
+def _helper_caller_topics(src):
+    """({topic string}, {note}) for the shared send helper in `src`: the
+    topics its callers can pass, followed back through parameters to the
+    `<name> = app.topic(...)` that bound them, and the notes on its send."""
+    tree = ast.parse(src)
+    _parents(tree)
+    lines = src.splitlines()
+    consts = {n.targets[0].id: n.value.value for n in tree.body
+              if isinstance(n, ast.Assign) and len(n.targets) == 1
+              and isinstance(n.targets[0], ast.Name)
+              and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)}
+    fns = {n.name: n for n in ast.walk(tree)
+           if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+    def params(fn):
+        a = fn.args
+        return [p.arg for p in a.posonlyargs + a.args], [p.arg for p in a.kwonlyargs]
+
+    def bound_in(fn, name):
+        """The topic string of `name = app.topic(...)` directly in `fn`, or None."""
+        for node in ast.walk(fn):
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == name
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and node.value.func.attr == "topic" and node.value.args
+                    and _enclosing_fn(node) is fn):
+                arg = node.value.args[0]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    return arg.value
+                if isinstance(arg, ast.Name) and arg.id in consts:
+                    return consts[arg.id]
+                raise AssertionError(f"line {node.lineno}: topic name is not a constant")
+        return None
+
+    def topics(name, fn, where, seen=()):
+        if fn is None:
+            raise AssertionError(f"line {where}: {name!r} is not bound to an app.topic(...)")
+        got = bound_in(fn, name)
+        if got is not None:
+            return {got}
+        pos, kwonly = params(fn)
+        if name not in pos and name not in kwonly:  # a closure: look one function out
+            return topics(name, _enclosing_fn(getattr(fn, "parent", None)), where, seen)
+        if (fn.name, name) in seen:
+            return set()
+        found, calls = set(), 0
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == fn.name):
+                continue
+            calls += 1
+            kw = {k.arg: k.value for k in node.keywords}
+            if name in kw:
+                value = kw[name]
+            elif name in pos and pos.index(name) < len(node.args):
+                value = node.args[pos.index(name)]
+            else:
+                raise AssertionError(f"line {node.lineno}: {fn.name}() is called without {name!r}")
+            if not isinstance(value, ast.Name):
+                raise AssertionError(f"line {node.lineno}: {name!r} of {fn.name}() is not a plain name")
+            found |= topics(value.id, _enclosing_fn(node), node.lineno, seen + ((fn.name, name),))
+        if not calls:
+            raise AssertionError(f"line {where}: nothing calls {fn.name}(), so {name!r} has no topic")
+        return found
+
+    passed = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == _HELPER):
+            assert node.args and isinstance(node.args[0], ast.Name), (
+                f"line {node.lineno}: the first argument of {_HELPER}() must be a plain name")
+            passed |= topics(node.args[0].id, _enclosing_fn(node), node.lineno)
+    notes = set()
+    for node in ast.walk(fns[_HELPER]):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in SEND):
+            span = lines[node.lineno - 1:node.end_lineno]
+            notes |= {m.group(1).strip("\"'") for m in map(ANNOTATION.search, span) if m}
+    return passed, notes
+
+
+def test_the_shared_rollup_send_names_exactly_the_topics_its_callers_pass():
+    src = (ROOT / "regional" / "aggregator_app.py").read_text(encoding="utf-8")
+    passed, notes = _helper_caller_topics(src)
+    assert passed, f"no caller of {_HELPER}() found"
+    msg = [f"a caller passes a topic the send call does not note: {t}" for t in sorted(passed - notes)]
+    msg += [f"the send call notes a topic no caller passes: {t}" for t in sorted(notes - passed)]
+    assert not msg, "\n".join(msg)
+
+
+def test_the_caller_check_sees_a_missing_note_and_an_unbound_topic():
+    src = (ROOT / "regional" / "aggregator_app.py").read_text(encoding="utf-8")
+    note = "# produces: region-wear-trends"
+    assert src.count(note) == 1
+    passed, notes = _helper_caller_topics(src.replace(note, ""))
+    assert passed - notes == {"region-wear-trends"}
+    call = "await _send_row(out_wear_trends,"
+    assert src.count(call) == 1
+    with pytest.raises(AssertionError, match="not bound to an app.topic"):
+        _helper_caller_topics(src.replace(call, "await _send_row(some_other_topic,"))
