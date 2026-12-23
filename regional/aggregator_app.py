@@ -1095,13 +1095,13 @@ def _slot_label(state, name: str, policy):
     slot = (state.labels or {}).get(name) or {}
     key = slot.get("key") or ""
     if not key or key.startswith("refused:"):
-        return None, f"input_unlabelled:{name}"
+        return None, f"input_unlabelled_{name}"
     try:
         body = json.loads(slot.get("body") or "")
     except (ValueError, TypeError):
-        return None, f"input_unlabelled:{name}"
+        return None, f"input_unlabelled_{name}"
     if not isinstance(body, dict):
-        return None, f"input_unlabelled:{name}"
+        return None, f"input_unlabelled_{name}"
     if body.get("policy") != policy.policy_id:
         return None, OTHER_POLICY
     label = label_from_body(body)

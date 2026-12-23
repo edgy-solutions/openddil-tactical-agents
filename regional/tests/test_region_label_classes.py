@@ -182,7 +182,7 @@ def test_unlabelled_refused_and_other_policy_form_no_class(caplog):
     assert not r.fleet.sent and not r.emitted
     lines = [m for m in caplog.messages if "fleet withheld" in m]
     assert lines == [f"aggregator({REGION}): fleet withheld 4 "
-                     "(input_unlabelled:logistics=3, other_policy=1)"]
+                     "(input_unlabelled_logistics=3, other_policy=1)"]
     assert all("SECRET-ID" not in m for m in caplog.messages)
 
 
@@ -320,7 +320,7 @@ def test_two_author_body_is_withheld_not_admissible(caplog):
     assert not r.fleet.sent
     assert [m for m in caplog.messages if "fleet withheld" in m] == [
         f"aggregator({REGION}): fleet withheld 2 "
-        "(input_unlabelled:logistics=1, label_body_not_admissible=1)"]
+        "(input_unlabelled_logistics=1, label_body_not_admissible=1)"]
 
 
 def test_env_policy_loading(tmp_path):

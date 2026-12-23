@@ -186,7 +186,7 @@ def test_cm_without_a_label_withholds_fleet_but_factors_still_go_out():
     _apply_cm(r.assets, _cm_payload())
     snapshot = list(r.assets.items())
     _classes, tally = agg._partition_by_label(snapshot, pol, "fleet")
-    assert tally == {"input_unlabelled:cm": 1}
+    assert tally == {"input_unlabelled_cm": 1}
     r.sweep()
     assert not r.fleet.sent
     assert _factor_releases(r) == [("ATL",)]
@@ -219,7 +219,7 @@ def test_entry_with_old_single_fields_is_withheld_until_its_input_sends_again():
     snapshot = list(r.assets.items())
     for output in ("fleet", "factors"):
         classes, tally = agg._partition_by_label(snapshot, pol, output)
-        assert classes == {} and tally == {"input_unlabelled:logistics": 1}
+        assert classes == {} and tally == {"input_unlabelled_logistics": 1}
     r.sweep()
     assert not (r.fleet.sent or r.factors.sent or r.wear.sent)
     agg._carry_labels(old, "logistics", _prov(_dims()))
@@ -276,7 +276,7 @@ def test_cm_label_is_decoded_and_bad_labels_withhold_the_asset_from_fleet():
         assert s["body"] == "", name
         assert s["key"] in ("", "refused:no_label"), name
         _classes, tally = agg._partition_by_label(list(t.items()), pol, "fleet")
-        assert tally == {"input_unlabelled:cm": 1}, name
+        assert tally == {"input_unlabelled_cm": 1}, name
 
 
 # 11
@@ -299,7 +299,7 @@ def test_fleet_counts_plus_tally_equal_the_snapshot_size():
     r.assets["no_input"] = _asset()
     snapshot = list(r.assets.items())
     _classes, tally = agg._partition_by_label(snapshot, pol, "fleet")
-    assert tally == {"input_unlabelled:logistics": 1, "other_policy": 1,
+    assert tally == {"input_unlabelled_logistics": 1, "other_policy": 1,
                      "dimension_missing": 1, "no_input": 1}
     r.sweep()
     rows = sum(m.asset_count for m in r.fleet_msgs().values())
@@ -320,7 +320,7 @@ def test_tally_log_line_names_the_output_and_holds_no_asset_id(caplog):
     lines = [m for m in caplog.messages if "withheld" in m]
     assert lines == [
         f"aggregator({REGION}): fleet withheld 2 "
-        "(input_unlabelled:logistics=1, no_input=1)",
-        f"aggregator({REGION}): factors withheld 1 (input_unlabelled:logistics=1)",
+        "(input_unlabelled_logistics=1, no_input=1)",
+        f"aggregator({REGION}): factors withheld 1 (input_unlabelled_logistics=1)",
     ]
     assert all("SECRET-ID" not in m for m in caplog.messages)
