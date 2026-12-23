@@ -165,7 +165,7 @@ def test_config_hash_is_canonical_and_tracks_every_input():
 # ---- the measured block ----------------------------------------------------
 MEASURED = {
     "date": "2026-11-09", "recording": "second lab, rev 30, t0 2026-11-08T02:12:42Z, through the 2026-11-09T02:23Z pull",
-    "basis": "recorded", "host": "lane 03 dev host, not the edge node; python 3.12",
+    "basis": "recorded", "host": "a development host, not the edge node; python 3.12",
     "records": 100, "assets": 3, "rate_per_s": 1.5,
     "per_sample_us": {"mean": 100.0, "p99": 250.0, "max": 9000.0},
     "peak_python_mib": 0.12, "state_bytes_per_asset": 375,

@@ -35,7 +35,7 @@ measured:
   date: "2026-11-10"
   recording: "second lab, rev 30, t0 2026-11-08T02:12:42Z, through the 2026-11-11T02:37Z pull; edge-02's run (the larger mean cpu 0.648 m; edge-01: 470889 records, 9 assets, mean 209.0 us, 0.376 m, peak 0.754 MiB, 567 state bytes per asset)"
   basis: recorded-timing-synthetic-values
-  host: "lane 03 dev host, not the edge node; python 3.11.1"
+  host: "a development host, not the edge node; python 3.11.1"
   records: 418618
   assets: 8
   rate_per_s: 1.599
