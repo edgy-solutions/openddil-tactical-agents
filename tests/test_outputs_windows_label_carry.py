@@ -105,6 +105,44 @@ class TestBoth:
         assert not ev.provenance.HasField("label")
 
 
+LABEL_FIELDS = {"label_source": "declared", "label_declaration_id": "decl-1",
+                "label_declared_under": POLICY}
+
+
+def with_fields(e):
+    for k, v in LABEL_FIELDS.items():
+        setattr(e.provenance, k, v)
+    return e
+
+
+@needs_label
+def test_window_carries_the_label_fields_with_the_label():
+    ev = win(with_fields(src(label=True)))
+    assert ev.provenance.HasField("label")
+    assert {k: getattr(ev.provenance, k) for k in LABEL_FIELDS} == LABEL_FIELDS
+
+
+@needs_label
+@pytest.mark.parametrize("e", [
+    lambda: with_fields(src(nation="", label=True)),
+    lambda: with_fields(src(label=True, key="")),
+], ids=["no_nation", "empty_key"])
+def test_window_without_a_carried_label_has_none_of_its_fields(e):
+    ev = win(e())
+    assert not ev.provenance.HasField("label")
+    assert {k: getattr(ev.provenance, k) for k in LABEL_FIELDS} == dict.fromkeys(LABEL_FIELDS, "")
+
+
+@needs_label
+def test_window_argument_label_fields_are_not_carried():
+    w = winpb.WindowedTelemetry()
+    for k, v in LABEL_FIELDS.items():
+        setattr(w.provenance, k, v)
+    for e in (src(), src(nation="")):
+        ev = win(e, w)
+        assert {k: getattr(ev.provenance, k) for k in LABEL_FIELDS} == dict.fromkeys(LABEL_FIELDS, "")
+
+
 @needs_label
 def test_window_argument_label_is_not_carried():
     w = winpb.WindowedTelemetry()

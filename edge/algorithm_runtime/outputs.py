@@ -401,7 +401,7 @@ def build_event(
         _copy_label(src, evt.provenance)  # C-3, 5 December: sustainment carries the body
         # The label's source, declaration id and declared-under policy travel
         # with the label, inside the same gate: never a label without them.
-        if evt.provenance.HasField("label"):
+        if _HAS_LABEL and evt.provenance.HasField("label"):
             evt.provenance.label_source = src.provenance.label_source
             evt.provenance.label_declaration_id = src.provenance.label_declaration_id
             evt.provenance.label_declared_under = src.provenance.label_declared_under
@@ -531,10 +531,18 @@ def _window_event(
     ev.provenance.ingest_time.FromNanoseconds(now_ns)
     ev.provenance.classification = "U"
     if _HAS_LABEL:
-        ev.provenance.ClearField("label")  # C-3, 5 December: only the source's label, never the window's
+        # Only the source's label and its three fields, never the window's.
+        for name in ("label", "label_source", "label_declaration_id", "label_declared_under"):
+            ev.provenance.ClearField(name)  # C-3, 5 December
     if src.provenance.originator_nation:
         ev.provenance.originator_nation = src.provenance.originator_nation
         _copy_label(src, ev.provenance)  # C-3, 5 December: windows carry the body
+        # As at the derived event hop: the label's source, declaration id and
+        # declared-under policy travel with the label, inside the same gate.
+        if _HAS_LABEL and ev.provenance.HasField("label"):
+            ev.provenance.label_source = src.provenance.label_source
+            ev.provenance.label_declaration_id = src.provenance.label_declaration_id
+            ev.provenance.label_declared_under = src.provenance.label_declared_under
     if src.provenance.releasable_to:
         ev.provenance.releasable_to.extend(src.provenance.releasable_to)
     ev.provenance.producer_stamp.unit = unit
