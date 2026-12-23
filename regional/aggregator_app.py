@@ -497,6 +497,8 @@ async def _emit_rollups(
         # cold start: every class we emitted has vanished and must retire.)
         return
 
+    _count_unreported_rows()
+
     now_ns = int(time.time() * 1_000_000_000)
     now_ts = Timestamp()
     now_ts.FromNanoseconds(now_ns)
@@ -642,6 +644,44 @@ async def _send_retirement(
 # an empty row would say the class has nothing to report.
 _ROWS_NOT_SENT: dict = {}
 
+# DELIVERIES NOBODY REPORTED. Three ways a row can end with no answer either
+# way. They are counted here by (stream, why) and logged as "delivery
+# unknown", at WARNING, apart from the rows above: the row may have arrived.
+#   - no_delivery_report: `send()` returned something with no callback hook,
+#     so a later failure could not be seen.
+#   - delivery_not_reported_by_next_sweep: the delivery had neither succeeded
+#     nor failed when the next sweep started. With the broker away the client
+#     keeps a row for as long as faust's producer_request_timeout (20 minutes
+#     unless set) before it fails it, so this is the early sign. If the row
+#     fails later it is counted above as well; if it arrives later the count
+#     here is not taken back.
+#   - delivery_cancelled: the pending delivery was cancelled.
+_ROWS_DELIVERY_UNKNOWN: dict = {}
+# (region_id, stream, cls) -> (pending delivery, size, entries), held only
+# until the delivery reports.
+_ROW_PENDING: dict = {}
+
+
+def _row_delivery_unknown(region_id: str, stream: str, cls: str, size: int,
+                          entries: int, why: str) -> None:
+    count = _ROWS_DELIVERY_UNKNOWN.get((stream, why), 0) + 1
+    _ROWS_DELIVERY_UNKNOWN[(stream, why)] = count
+    log.warning("aggregator(%s): %s row for class %s: delivery unknown (%s): "
+                "%d bytes, %d entries; %s rows with delivery unknown for "
+                "this cause since start: %d",
+                region_id, stream, cls or "<none>", why, size, entries,
+                stream, count)
+
+
+def _count_unreported_rows() -> None:
+    """Called when a sweep starts: every row of an earlier sweep whose
+    delivery has not reported yet is counted as unknown, once."""
+    for slot in sorted(_ROW_PENDING):
+        pending, size, entries = _ROW_PENDING.pop(slot)
+        if not pending.done():
+            _row_delivery_unknown(slot[0], slot[1], slot[2], size, entries,
+                                  "delivery_not_reported_by_next_sweep")
+
 
 def _row_not_sent(region_id: str, stream: str, cls: str, size: int,
                   entries: int, cause: str) -> None:
@@ -658,7 +698,8 @@ async def _send_row(out, *, region_id: str, stream: str, cls: str,
                     value: bytes, entries: int) -> None:
     """Send one class row. A send the producer refuses, or a delivery that
     fails afterwards, is counted and logged (see ROWS THE BROKER DOES NOT
-    TAKE) and never raised. Any other exception is raised as before."""
+    TAKE) and never raised. A delivery nobody reports is counted apart (see
+    DELIVERIES NOBODY REPORTED). Any other exception is raised as before."""
     size = len(value)
     try:
         pending = await out.send(key=_partial_key(region_id, cls), value=value)
@@ -668,10 +709,19 @@ async def _send_row(out, *, region_id: str, stream: str, cls: str,
         return
     watch = getattr(pending, "add_done_callback", None)
     if watch is None:
+        _row_delivery_unknown(region_id, stream, cls, size, entries,
+                              "no_delivery_report")
         return
+    slot = (region_id, stream, cls)
+    held = (pending, size, entries)
+    _ROW_PENDING[slot] = held
 
     def _delivered(fut) -> None:
+        if _ROW_PENDING.get(slot) is held:
+            del _ROW_PENDING[slot]
         if fut.cancelled():
+            _row_delivery_unknown(region_id, stream, cls, size, entries,
+                                  "delivery_cancelled")
             return
         exc = fut.exception()
         if exc is not None:

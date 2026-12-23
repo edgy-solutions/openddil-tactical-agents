@@ -149,9 +149,10 @@ class _Rig:
 @pytest.fixture(autouse=True)
 def _label_mode():
     agg._LABEL_POLICY = _policy()
-    tally = getattr(agg, "_ROWS_NOT_SENT", None)
-    if tally is not None:
-        tally.clear()
+    for name in ("_ROWS_NOT_SENT", "_ROWS_DELIVERY_UNKNOWN", "_ROW_PENDING"):
+        tally = getattr(agg, name, None)
+        if tally is not None:
+            tally.clear()
     yield
     agg._LABEL_POLICY = None
 
@@ -278,3 +279,144 @@ def test_an_exception_that_is_not_a_send_error_is_still_raised():
     r.assets["a"] = _asset("ATL", factors=["f1"])
     with pytest.raises(RuntimeError):
         r.sweep()
+
+
+# A delivery nobody reports. The row may have arrived, so it is counted
+# apart from the rows not sent, as "delivery unknown".
+
+class _AnsweringTopic(_Topic):
+    """Like the real producer with room: the send returns a future, and the
+    delivery succeeds on it."""
+
+    async def send(self, key, value):
+        self.sent.append((key, value))
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(None)
+        return fut
+
+
+class _NoAnswerTopic(_Topic):
+    """The send returns a future and the delivery never completes, the way
+    the client holds a row while the broker is away."""
+
+    async def send(self, key, value):
+        self.sent.append((key, value))
+        return asyncio.get_running_loop().create_future()
+
+
+class _CancelledTopic(_Topic):
+    async def send(self, key, value):
+        fut = asyncio.get_running_loop().create_future()
+        fut.cancel()
+        return fut
+
+
+def _unknown_lines(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING
+            and "delivery unknown" in r.getMessage()]
+
+
+def _all_answering(**kw):
+    topics = {"factors": _AnsweringTopic(), "wear": _AnsweringTopic()}
+    topics.update(kw)
+    r = _Rig(**topics)
+    r.fleet = _AnsweringTopic()
+    return r
+
+
+def test_a_delivered_row_counts_nothing_and_is_not_held(caplog):
+    r = _all_answering()
+    _three_classes(r)
+    with caplog.at_level(logging.WARNING):
+        r.sweep()
+        r.sweep()
+    assert agg._ROWS_NOT_SENT == {}
+    assert agg._ROWS_DELIVERY_UNKNOWN == {}
+    assert agg._ROW_PENDING == {}
+    assert _unknown_lines(caplog) == [] and _not_sent_lines(caplog) == []
+
+
+def test_a_delivery_that_never_completes_is_counted_as_unknown_at_the_next_sweep(caplog):
+    r = _all_answering(factors=_NoAnswerTopic())
+    _three_classes(r)
+    with caplog.at_level(logging.WARNING):
+        r.sweep()
+    # Nothing is known yet: the rows were handed over a moment ago.
+    assert agg._ROWS_DELIVERY_UNKNOWN == {}
+    assert _unknown_lines(caplog) == []
+    with caplog.at_level(logging.WARNING):
+        r.sweep()
+    why = ("factors", "delivery_not_reported_by_next_sweep")
+    assert agg._ROWS_DELIVERY_UNKNOWN == {why: 3}
+    # Unknown is not "not sent": the row may have arrived.
+    assert agg._ROWS_NOT_SENT == {}
+    assert _not_sent_lines(caplog) == []
+    lines = _unknown_lines(caplog)
+    assert len(lines) == 3
+    assert all("factors row for class lk2:" in line for line in lines)
+    assert all("(delivery_not_reported_by_next_sweep)" in line for line in lines)
+    assert sorted(line.rsplit(" ", 1)[1] for line in lines) == ["1", "2", "3"]
+    assert [line for line in lines if "200 entries" in line and BIG_FACTOR not in line]
+    assert not any(BIG_FACTOR in line or "f-small" in line for line in lines)
+    # Each row is counted once: the third sweep counts the second sweep's
+    # rows, not the first sweep's again.
+    r.sweep()
+    assert agg._ROWS_DELIVERY_UNKNOWN == {why: 6}
+
+
+def test_the_last_row_of_a_class_that_has_gone_is_counted_too(caplog):
+    r = _all_answering(factors=_NoAnswerTopic())
+    _three_classes(r)
+    r.sweep()
+    del r.assets["a"]
+    with caplog.at_level(logging.WARNING):
+        r.sweep()
+    assert agg._ROWS_DELIVERY_UNKNOWN == {
+        ("factors", "delivery_not_reported_by_next_sweep"): 3}
+
+
+def test_a_send_that_returns_nothing_to_watch_is_counted_as_unknown(caplog):
+    r = _all_answering(factors=_Topic())
+    _three_classes(r)
+    with caplog.at_level(logging.WARNING):
+        r.sweep()
+    assert agg._ROWS_DELIVERY_UNKNOWN == {("factors", "no_delivery_report"): 3}
+    assert agg._ROWS_NOT_SENT == {}
+    lines = _unknown_lines(caplog)
+    assert len(lines) == 3
+    assert all("(no_delivery_report)" in line for line in lines)
+    assert not any(BIG_FACTOR in line for line in lines)
+
+
+def test_a_cancelled_delivery_is_counted_as_unknown(caplog):
+    r = _all_answering(wear=_CancelledTopic())
+    r.assets["a"] = _asset("ATL", factors=["f1"], wear=["engine"])
+    with caplog.at_level(logging.WARNING):
+        r.sweep()
+    assert agg._ROWS_DELIVERY_UNKNOWN == {("wear", "delivery_cancelled"): 1}
+    assert agg._ROWS_NOT_SENT == {}
+    assert agg._ROW_PENDING == {}
+
+
+def test_a_row_counted_as_unknown_that_fails_later_is_counted_as_not_sent_too(caplog):
+    class _Held:
+        async def send(self, key, value):
+            self.fut = asyncio.get_running_loop().create_future()
+            return self.fut
+
+    async def go():
+        out = _Held()
+        await agg._send_row(out, region_id=REGION, stream="factors",
+                            cls="lk2:some-class", value=b"row", entries=1)
+        agg._count_unreported_rows()
+        out.fut.set_exception(MessageSizeTooLargeError())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.new_event_loop().run_until_complete(go())
+    assert agg._ROWS_DELIVERY_UNKNOWN == {
+        ("factors", "delivery_not_reported_by_next_sweep"): 1}
+    assert agg._ROWS_NOT_SENT == {("factors", "MessageSizeTooLargeError"): 1}
+    assert len(_unknown_lines(caplog)) == 1 and len(_not_sent_lines(caplog)) == 1

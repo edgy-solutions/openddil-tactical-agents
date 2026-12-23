@@ -78,6 +78,16 @@ Two limits apply, and neither is set by this service or by the chart's
 topic list today: the producer's own request limit (Faust's default,
 1,000,000 bytes) and the topic's or the broker's largest message.
 
+The two settings that raise them:
+
+| Limit | Setting | Where it would be set |
+|---|---|---|
+| the producer's | Faust's `producer_max_request_size` | this service does not pass it to its app today; Faust also reads it from the `PRODUCER_MAX_REQUEST_SIZE` environment variable |
+| the topic's | `max.message.bytes` on `region-fleet-summary`, `region-top-factors` and `region-wear-trends` | the topic list of whatever creates the topics; without it the broker's `kafka_batch_max_bytes` applies |
+
+Raising one without the other moves the refusal from one row of the table
+below to the other. A row is never split.
+
 Measured with faust-streaming 0.15.6 and aiokafka 0.11.0 against a
 one-node Redpanda:
 
@@ -96,9 +106,40 @@ count of rows not sent for that stream and cause since the process
 started. The row's content is never logged. The sweep goes on to the
 class's other rows and to the other classes.
 
+The class key in that line differs by mode. In label mode it is a digest
+(`lk2:` and a hash of the class's label), so the line holds no label
+text. In nation mode it is the class's audience values themselves, sorted
+and joined by commas.
+
 A class whose row is refused keeps its last delivered row on the topic:
 readers see an older row for that class, not an empty one, until a later
 row fits. The row is not retired, because the class still has assets.
+No field of a row says that it is behind. A reader can tell a stale class
+row only by its `observed_at`: a row older than a few emit intervals
+(`REGIONAL_HEARTBEAT_INTERVAL_S`) is one the aggregator has not replaced.
+
+A class whose first row is refused has no row at all. Downstream that
+class is absent, which looks the same as a class that does not exist; the
+only trace is the log line and the count in the process.
+
+### A delivery nobody reports
+
+A row can also end with no answer either way. These are counted apart,
+by stream and reason, and logged at warning level as `delivery unknown`
+with the same fields and no content, because the row may have arrived:
+
+| Reason | When |
+|---|---|
+| `delivery_not_reported_by_next_sweep` | the delivery had neither succeeded nor failed when the next sweep started |
+| `no_delivery_report` | the send returned nothing a later failure could be seen on |
+| `delivery_cancelled` | the pending delivery was cancelled |
+
+The client can hold a row for as long as Faust's
+`producer_request_timeout` (20 minutes unless set) before it fails it, so
+the first reason is the early sign of a broker that does not answer: one
+line per row per sweep. A row counted this way that fails later is
+counted as not sent as well; one that arrives later stays counted. The
+send of an empty retirement row is not watched in either way.
 
 This service has no metrics endpoint, so the count lives in the log line
 and in the process, and starts again at zero on a restart. The image
