@@ -352,8 +352,9 @@ def _shape(value) -> str:
     """The type of a value, and for a list the types of its non-string items."""
     shape = type(value).__name__
     if isinstance(value, list):
-        shape += " with non-string items of type " + ",".join(sorted(
-            {type(x).__name__ for x in value if not isinstance(x, str)}))
+        odd = sorted({type(x).__name__ for x in value if not isinstance(x, str)})
+        if odd:
+            shape += " with non-string items of type " + ",".join(odd)
     return shape
 
 

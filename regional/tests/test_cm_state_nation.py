@@ -286,3 +286,15 @@ def test_unlabelled_row_is_neither_counted_nor_logged(fields, caplog):
     assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
     assert agg.refused_nation_pairs() == before
     assert _warnings(caplog) == []
+
+
+def test_a_list_of_strings_is_logged_as_a_plain_list(caplog):
+    # The item types are named only when an item is not a string; a list of
+    # strings must not log "non-string items of type" followed by nothing.
+    with caplog.at_level("WARNING", logger=LOGGER):
+        _apply(_table(), originator_nation=["ZZZ"], releasable_to=["DEU"])
+        _apply(_table(), releasable_to=["ZZZ"])
+    msgs = _warnings(caplog)
+    assert len(msgs) == 2
+    for m in msgs:
+        assert " is list (" in m and "non-string" not in m and "ZZZ" not in m
