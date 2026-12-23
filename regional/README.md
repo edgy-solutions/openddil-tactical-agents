@@ -138,8 +138,34 @@ The client can hold a row for as long as Faust's
 `producer_request_timeout` (20 minutes unless set) before it fails it, so
 the first reason is the early sign of a broker that does not answer: one
 line per row per sweep. A row counted this way that fails later is
-counted as not sent as well; one that arrives later stays counted. The
-send of an empty retirement row is not watched in either way.
+counted as not sent as well; one that arrives later stays counted. A row is
+never counted as unknown twice: a row a sweep already counted is not counted
+again if its delivery is cancelled afterwards.
+
+The unknown count is therefore an upper bound on rows lost: a row that
+arrives later stays counted, and a row counted as unknown that fails later
+is in both counts. Rows still pending when the process stops are never
+counted.
+
+A retirement row (the empty row that overwrites a class that has gone) is
+watched like a class row, with 0 entries. A retirement the producer refuses
+at the call still ends the sweep, as before.
+
+Log volume: at most one line per row per sweep, so at most three times the
+number of classes per sweep. With the broker away, the error lines for rows
+that fail come on top, later.
+
+`producer_max_request_size` (with its `PRODUCER_MAX_REQUEST_SIZE`
+environment variable) and `producer_request_timeout` are the client
+library's setting names, taken from its source at the measured release.
+This repository neither sets them nor pins that release (the requirement is
+a lower bound only), so a newer release may name or default them
+differently.
+
+Any change to a place that sends to one of the three rollup topics needs the
+produces manifest check as well as this folder's tests. From the repository
+root: `python -m pytest tests/test_produces_manifest.py` (a separate CI
+step).
 
 This service has no metrics endpoint, so the count lives in the log line
 and in the process, and starts again at zero on a restart. The image

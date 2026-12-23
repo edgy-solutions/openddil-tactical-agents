@@ -619,7 +619,12 @@ async def _send_retirement(
                           label_body=retired_label["body"])
     else:
         _stamp_provenance(msg.provenance, region_id, now_ts, _class_releasable(cls))
-    await out.send(key=key, value=msg.SerializeToString())
+    value = msg.SerializeToString()
+    # A send the producer refuses is raised out of the sweep, as before. What
+    # the send returns is watched like a class row's.
+    pending = await out.send(key=key, value=value)
+    _watch_row(pending, region_id=region_id, stream=stream, cls=cls,
+               size=len(value), entries=0)
 
 
 # ROWS THE BROKER DOES NOT TAKE. A label class row has no size cap (see the
@@ -641,7 +646,10 @@ async def _send_retirement(
 # The sweep goes on to the other rows. This app has no metrics endpoint, so
 # the log line carries the running count. The class's last delivered row
 # stays on the compacted topic with its old observed_at. It is not retired:
-# an empty row would say the class has nothing to report.
+# an empty row would say the class has nothing to report. A retirement row
+# is watched the same way (with 0 entries): a delivery that fails afterwards
+# is counted here. A retirement the producer refuses at the call is still
+# raised out of the sweep.
 _ROWS_NOT_SENT: dict = {}
 
 # DELIVERIES NOBODY REPORTED. Three ways a row can end with no answer either
@@ -655,7 +663,9 @@ _ROWS_NOT_SENT: dict = {}
 #     unless set) before it fails it, so this is the early sign. If the row
 #     fails later it is counted above as well; if it arrives later the count
 #     here is not taken back.
-#   - delivery_cancelled: the pending delivery was cancelled.
+#   - delivery_cancelled: the pending delivery was cancelled before any sweep
+#     counted it; a row a sweep already counted is not counted again.
+# Retirement rows are watched too, with 0 entries.
 _ROWS_DELIVERY_UNKNOWN: dict = {}
 # (region_id, stream, cls) -> (pending delivery, size, entries), held only
 # until the delivery reports.
@@ -704,7 +714,9 @@ async def _send_row(out, *, region_id: str, stream: str, cls: str,
     try:
         # `out` is one of the three rollup topics, handed in by the caller.
         # The notes name them for tests/test_produces_manifest.py, which
-        # cannot follow a topic passed as an argument.
+        # cannot follow a topic passed as an argument. Any change to a place
+        # that sends to a topic needs `python -m pytest
+        # tests/test_produces_manifest.py` from the repository root too.
         pending = await out.send(  # produces: region-fleet-summary
             key=_partial_key(region_id, cls),  # produces: region-top-factors
             value=value)  # produces: region-wear-trends
@@ -712,6 +724,15 @@ async def _send_row(out, *, region_id: str, stream: str, cls: str,
         _row_not_sent(region_id, stream, cls, size, entries,
                       type(exc.__cause__ or exc).__name__)
         return
+    _watch_row(pending, region_id=region_id, stream=stream, cls=cls,
+               size=size, entries=entries)
+
+
+def _watch_row(pending, *, region_id: str, stream: str, cls: str, size: int,
+               entries: int) -> None:
+    """What a row's send returned: hold it until it reports, and count a
+    delivery that fails or is cancelled. Shared by the class rows and the
+    retirement rows."""
     watch = getattr(pending, "add_done_callback", None)
     if watch is None:
         _row_delivery_unknown(region_id, stream, cls, size, entries,
@@ -722,11 +743,16 @@ async def _send_row(out, *, region_id: str, stream: str, cls: str,
     _ROW_PENDING[slot] = held
 
     def _delivered(fut) -> None:
-        if _ROW_PENDING.get(slot) is held:
+        # Still in the table: no sweep has counted this row as unknown yet.
+        # A cancelled delivery is counted only then, so a row is never
+        # counted as unknown twice.
+        still_held = _ROW_PENDING.get(slot) is held
+        if still_held:
             del _ROW_PENDING[slot]
         if fut.cancelled():
-            _row_delivery_unknown(region_id, stream, cls, size, entries,
-                                  "delivery_cancelled")
+            if still_held:
+                _row_delivery_unknown(region_id, stream, cls, size, entries,
+                                      "delivery_cancelled")
             return
         exc = fut.exception()
         if exc is not None:

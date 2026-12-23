@@ -420,3 +420,126 @@ def test_a_row_counted_as_unknown_that_fails_later_is_counted_as_not_sent_too(ca
         ("factors", "delivery_not_reported_by_next_sweep"): 1}
     assert agg._ROWS_NOT_SENT == {("factors", "MessageSizeTooLargeError"): 1}
     assert len(_unknown_lines(caplog)) == 1 and len(_not_sent_lines(caplog)) == 1
+
+
+class _HeldTopic(_Topic):
+    """The send returns a future the test settles itself."""
+
+    def __init__(self):
+        super().__init__()
+        self.futs = []
+
+    async def send(self, key, value):
+        self.sent.append((key, value))
+        fut = asyncio.get_running_loop().create_future()
+        self.futs.append(fut)
+        return fut
+
+
+def _settle(fut, step):
+    """Run `step`, then let the callbacks of `fut` run on its own loop."""
+    loop = fut.get_loop()
+    step()
+    loop.run_until_complete(asyncio.sleep(0))
+    loop.run_until_complete(asyncio.sleep(0))
+
+
+def test_a_row_counted_at_the_next_sweep_is_not_counted_again_when_cancelled(caplog):
+    r = _all_answering(factors=_HeldTopic())
+    r.assets["a"] = _asset("ATL", factors=["f1"])
+    r.sweep()
+    with caplog.at_level(logging.WARNING):
+        r.sweep()
+        why = ("factors", "delivery_not_reported_by_next_sweep")
+        assert agg._ROWS_DELIVERY_UNKNOWN == {why: 1}
+        # Both rows of the two sweeps are still open; the first one's
+        # delivery is cancelled after it was counted.
+        _settle(r.factors.futs[0], r.factors.futs[0].cancel)
+    assert agg._ROWS_DELIVERY_UNKNOWN == {why: 1}
+    assert agg._ROWS_NOT_SENT == {}
+    assert len(_unknown_lines(caplog)) == 1
+
+
+def test_a_row_counted_at_the_next_sweep_that_arrives_later_stays_counted(caplog):
+    r = _all_answering(factors=_HeldTopic())
+    r.assets["a"] = _asset("ATL", factors=["f1"])
+    r.sweep()
+    with caplog.at_level(logging.WARNING):
+        r.sweep()
+        _settle(r.factors.futs[0],
+                lambda: r.factors.futs[0].set_result(None))
+    assert agg._ROWS_DELIVERY_UNKNOWN == {
+        ("factors", "delivery_not_reported_by_next_sweep"): 1}
+    assert agg._ROWS_NOT_SENT == {}
+    assert len(_unknown_lines(caplog)) == 1 and _not_sent_lines(caplog) == []
+
+
+def _retire(out, **kw):
+    from google.protobuf.timestamp_pb2 import Timestamp
+    other = _Topic()
+    args = dict(region_id=REGION, stream="factors", cls="ATL",
+                now_ts=Timestamp(seconds=1), out_fleet_summary=other,
+                out_top_factors=out, out_wear_trends=other)
+    args.update(kw)
+    return agg._send_retirement(**args)
+
+
+def test_a_retirement_whose_delivery_fails_afterwards_is_counted_as_not_sent(caplog):
+    out = _HeldTopic()
+
+    async def go():
+        await _retire(out)
+        out.futs[0].set_exception(MessageSizeTooLargeError())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.new_event_loop().run_until_complete(go())
+    assert agg._ROWS_NOT_SENT == {("factors", "MessageSizeTooLargeError"): 1}
+    lines = _not_sent_lines(caplog)
+    assert len(lines) == 1
+    assert "factors row for class ATL not sent" in lines[0]
+    assert "0 entries" in lines[0]
+
+
+def test_a_retirement_still_pending_at_the_next_sweep_is_counted_as_unknown(caplog):
+    out = _HeldTopic()
+
+    async def go():
+        await _retire(out)
+        agg._count_unreported_rows()
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.new_event_loop().run_until_complete(go())
+    assert agg._ROWS_DELIVERY_UNKNOWN == {
+        ("factors", "delivery_not_reported_by_next_sweep"): 1}
+    assert agg._ROWS_NOT_SENT == {}
+    assert len(_unknown_lines(caplog)) == 1
+
+
+def test_a_retirement_the_producer_refuses_still_ends_the_sweep():
+    class _Refuse(_Topic):
+        async def send(self, key, value):
+            raise ProducerSendError("refused")
+
+    r = _Rig()
+    r.assets["a"] = _asset("ATL", factors=["f1"])
+    r.sweep()
+    del r.assets["a"]
+    r.factors = _Refuse()
+    with pytest.raises(ProducerSendError):
+        r.sweep()
+    assert agg._ROWS_NOT_SENT == {}
+
+
+def test_every_row_of_a_send_with_nothing_to_watch_is_reported_as_unknown(caplog):
+    r = _Rig()
+    r.assets["a"] = _asset("ATL", factors=["f1"], wear=["engine"])
+    with caplog.at_level(logging.WARNING):
+        r.sweep()
+    lines = [r_.getMessage() for r_ in caplog.records
+             if r_.levelno == logging.WARNING]
+    for stream in ("fleet", "factors", "wear"):
+        mine = [x for x in lines if f"{stream} row for class" in x]
+        assert len(mine) == 1, stream
+        assert "delivery unknown" in mine[0] and "no_delivery_report" in mine[0]
