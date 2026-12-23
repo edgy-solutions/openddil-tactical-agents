@@ -238,7 +238,21 @@ _HELPER = "_send_row"
 def _helper_caller_topics(src):
     """({topic string}, {note}) for the shared send helper in `src`: the
     topics its callers can pass, followed back through parameters to the
-    `<name> = app.topic(...)` that bound them, and the notes on its send."""
+    `<name> = app.topic(...)` that bound them, and the notes on its send.
+
+    What it cannot see:
+    - a caller in another file (only `src` is read);
+    - a call through an attribute, `x._send_row(...)`;
+    - a table of functions built any other way than a tuple or list assigned
+      to one name and walked by a plain `for` (a dict, a comprehension,
+      appended rows, `enumerate(...)` or a slice, a function under an
+      attribute, a table in another function or at module level);
+    - the loop's topic name reassigned inside the loop before the call.
+    A missed table is loud (the check raises) when the function has no other
+    caller, and silent only when another caller of the same function is
+    found. The reassigned name is always silent: the table's element is used.
+    A missed attribute call of the helper itself is loud only while no plain
+    call of it exists."""
     tree = ast.parse(src)
     _parents(tree)
     lines = src.splitlines()
@@ -370,3 +384,12 @@ def test_the_caller_check_sees_a_missing_note_and_an_unbound_topic():
     passed, notes = _helper_caller_topics(
         src.replace(row, '("wear", _emit_wear, out_fleet_summary),'))
     assert notes - passed == {"region-wear-trends"}
+
+
+def test_a_direct_caller_that_passes_an_unbound_name_is_refused():
+    src = (ROOT / "regional" / "aggregator_app.py").read_text(encoding="utf-8")
+    call = 'await _send_row(out, region_id=region_id, stream="wear",'
+    assert src.count(call) == 1
+    with pytest.raises(AssertionError, match="not bound to an app.topic"):
+        _helper_caller_topics(src.replace(
+            call, 'await _send_row(some_other_topic, region_id=region_id, stream="wear",'))

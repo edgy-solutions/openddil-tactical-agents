@@ -101,10 +101,18 @@ restarts at zero with the process, nothing sends it anywhere, and no reader
 of it is built.
 
 A producer that alternates between two labels for one asset (or two feeds
-under two labels) causes a drop and a log line at every record, and the
-asset's wear never accumulates. A label written differently is a different
-label here: the comparison is of the label as written, so the same release
-list in another order drops wear too.
+under two labels) causes a drop and a log line at every record from the
+second one on (the first record of an asset has nothing stored to compare
+with, and a record that finds no wear held drops nothing), and the asset's
+wear never accumulates. A label written differently is a different label
+here: the comparison is of the label as written, so the same release list in
+another order drops wear too. That is a cost: a producer that sends the same
+release list in another order changes the label, and the asset's wear is
+dropped and counted although the class is the same.
+
+What a reader of the old class sees when wear moves to another label: the old
+class's wear row goes out once, empty (the retirement row), and after that the
+class is forgotten, so nothing more is sent for it.
 
 In nation mode a change of label text drops wear as well, although nation
 mode builds its classes from the nation pair alone. That is on purpose: the

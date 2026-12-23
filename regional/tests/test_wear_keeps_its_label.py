@@ -388,3 +388,25 @@ def test_old_class_wear_row_is_retired_once_after_a_drop():
     assert _held(rows[key_b]) == {"c2": 1}
     r.sweep()
     assert key_a not in _wear_rows(r)
+
+
+def test_a_replayed_older_record_drops_the_newer_wear_again(caplog):
+    _reset()
+    agg._LABEL_POLICY = _policy(POLICY_A)
+    r = _Rig()
+    prov_a = _prov(_dims(), "lk2:a")
+    prov_b = _prov(_dims(release=["BDR"]), "lk2:b")
+    _sustainment(r.assets, "a1", {"c1": (5.0, "h")}, prov_a)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        _sustainment(r.assets, "a1", {"c2": (6.0, "h")}, prov_b)
+        assert agg._WEAR_DROPPED == {"records": 1, "components": 1}
+        # The same record as the first one, arriving again: the label is
+        # compared with the stored one, not with any order of arrival, so
+        # the wear that arrived under B is dropped as well.
+        _sustainment(r.assets, "a1", {"c1": (5.0, "h")}, prov_a)
+    assert agg._WEAR_DROPPED == {"records": 2, "components": 2}
+    assert len(_lines(caplog, "wear state dropped")) == 2
+    assert set(r.assets["a1"].sustainment_wear) == {"c1"}
+    r.sweep()
+    held = [_held(m) for m in _wear_rows(r).values()]
+    assert held == [{"c1": 1}]
