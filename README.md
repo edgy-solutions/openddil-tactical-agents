@@ -41,6 +41,9 @@ the host differs. element_bands is the first unit to run this way.
   declaring durable or mixed state, or one that needs the windows-topic
   coordination (`window` and `element_window` outputs), is refused at startup,
   naming the unit.
+- **Outside the image:** the library is an optional extra. Running
+  `edge/quix_edge.py` from a checkout needs `pip install '.[quix]'` (or
+  `uv sync --extra quix`); a plain install leaves the library out.
 
 ## Dynamic Configuration
 
