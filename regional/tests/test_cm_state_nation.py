@@ -23,13 +23,27 @@ def _run(coro):
     return asyncio.get_event_loop().run_until_complete(coro)
 
 
+# The earlier good record behind `_table()`: values no record in these tests
+# sends, so a refused record that wrote anything would show.
+EARLIER = {"cm_overall_status": 1, "cm_lifecycle": 1,
+           "last_updated_ns": 111, "last_source_edge_id": "edge-old"}
+
+
 def _table(nation="FRA", releasable=("USA",)):
     t = _FakeTable()
     st = agg.AssetState()
     st.originator_nation = nation
     st.releasable_to = list(releasable)
+    for k, v in EARLIER.items():
+        setattr(st, k, v)
     t["a1"] = st
     return t
+
+
+def _unchanged(st):
+    """The row is exactly the earlier good record: pair and all."""
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+    assert {k: getattr(st, k) for k in EARLIER} == EARLIER
 
 
 def _apply(table, **fields):
@@ -130,11 +144,10 @@ def test_release_that_is_a_string_is_not_split_into_characters():
     assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
 
 
-def test_release_that_is_a_number_does_not_raise_and_writes_the_row_back():
+def test_release_that_is_a_number_does_not_raise_and_leaves_the_row():
     t = _table()
     st = _apply(t, originator_nation="GBR", releasable_to=5)
-    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
-    assert st.cm_overall_status == 2
+    _unchanged(st)
 
 
 def test_release_that_is_an_object_is_not_read_as_its_keys():
@@ -154,12 +167,10 @@ BAD_RELEASES = {
 
 
 @pytest.mark.parametrize("bad", list(BAD_RELEASES.values()), ids=list(BAD_RELEASES))
-def test_bad_release_leaves_the_whole_pair_and_counts_once(bad):
+def test_bad_release_leaves_the_whole_row_and_counts_once(bad):
     before = agg.refused_nation_pairs()
     st = _apply(_table(), originator_nation="GBR", releasable_to=bad)
-    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
-    assert (st.cm_overall_status, st.cm_lifecycle) == (2, 3)
-    assert st.last_updated_ns > 0
+    _unchanged(st)
     assert agg.refused_nation_pairs() == before + 1
 
 
@@ -309,17 +320,16 @@ def test_a_list_of_strings_is_logged_as_a_plain_list(caplog):
     {"releasable_to": ["USA"]},
     {"provenance": {"originator_nation": "GBR", "releasable_to": {"USA": 1}}},
 ])
-def test_first_ever_record_with_a_bad_pair_stores_an_unlabelled_row(fields, caplog):
-    # No earlier pair to keep: the row is still written (status, lifecycle,
-    # time), its pair stays at the unlabelled default, and the drop counts.
+def test_first_ever_record_with_a_bad_pair_stores_no_row(fields, caplog):
+    # Nothing from a refused record is applied, so a first record that is
+    # refused leaves the table without the asset; the drop counts.
     table = _FakeTable()
     before = agg.refused_nation_pairs()
     with caplog.at_level("WARNING", logger=LOGGER):
-        st = _apply(table, **fields)
-    assert "a1" in table
-    assert (st.originator_nation, st.releasable_to) == ("", [])
-    assert (st.cm_overall_status, st.cm_lifecycle) == (2, 3)
-    assert st.last_updated_ns > 0
+        _run(agg._apply_cm_state(
+            {"asset_id": "a1", "overall_status": 2, "lifecycle": 3,
+             "edge_id": "edge-new", **fields}, table))
+    assert "a1" not in table
     assert agg.refused_nation_pairs() == before + 1
     assert len(_warnings(caplog)) == 1
 
@@ -352,3 +362,44 @@ def test_first_ever_bad_pair_then_a_good_pair_labels_the_row():
     st = _apply(table, originator_nation="GBR", releasable_to=[])
     assert (st.originator_nation, st.releasable_to) == ("GBR", [])
     assert agg.refused_nation_pairs() == before + 1
+
+
+# --- a refused record applies nothing, a good one applies everything ----------------------
+
+REFUSED_RECORDS = {
+    "release_string": {"originator_nation": "GBR", "releasable_to": "DEU"},
+    "release_number": {"originator_nation": "GBR", "releasable_to": 5},
+    "release_list_with_non_string": {"originator_nation": "GBR", "releasable_to": ["DEU", 5]},
+    "nation_not_a_string": {"originator_nation": 424242, "releasable_to": ["DEU"]},
+    "release_with_no_nation": {"releasable_to": ["DEU"]},
+    "provenance_release_object": {"provenance": {"originator_nation": "GBR",
+                                                 "releasable_to": {"DEU": 1}}},
+}
+
+
+@pytest.mark.parametrize("fields", list(REFUSED_RECORDS.values()), ids=list(REFUSED_RECORDS))
+def test_a_refused_record_leaves_status_lifecycle_time_and_edge(fields):
+    # The asset looks as old as its last good record: the refused record's
+    # status, lifecycle and source edge are not applied, and the update time
+    # does not move.
+    t = _table()
+    before = agg.refused_nation_pairs()
+    st = _apply(t, edge_id="edge-new", **fields)
+    _unchanged(st)
+    assert agg.refused_nation_pairs() == before + 1
+
+
+def test_a_good_unlabelled_record_still_applies_status_time_and_edge():
+    st = _apply(_table(), edge_id="edge-new", originator_nation="", releasable_to=[])
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+    assert (st.cm_overall_status, st.cm_lifecycle) == (2, 3)
+    assert st.last_updated_ns > 111
+    assert st.last_source_edge_id == "edge-new"
+
+
+def test_the_refusal_log_says_the_record_was_dropped_whole(caplog):
+    with caplog.at_level("WARNING", logger=LOGGER):
+        _apply(_table(), originator_nation="GBR", releasable_to=7)
+    msgs = _warnings(caplog)
+    assert len(msgs) == 1
+    assert "nothing applied" in msgs[0] and " is int " in msgs[0]

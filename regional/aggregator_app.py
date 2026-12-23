@@ -344,7 +344,10 @@ _refused_nation_pairs = 0
 
 
 def refused_nation_pairs() -> int:
-    """How many nation pairs `_apply_cm_state` has refused since start."""
+    """How many CM records `_apply_cm_state` has refused for a bad nation pair.
+
+    Each refusal drops the whole record, so this is also the count of
+    asset-cm-state records dropped since start."""
     return _refused_nation_pairs
 
 
@@ -359,11 +362,12 @@ def _shape(value) -> str:
 
 
 def _note_refused_pair(asset_id: str, reason: str, value) -> None:
-    """Count and log a dropped pair. Shape only: never the value or an item."""
+    """Count and log a dropped record. Shape only: never the value or an item."""
     global _refused_nation_pairs
     _refused_nation_pairs += 1
-    log.warning("aggregator: refused nation pair for asset %s: %s is %s "
-                "(refused so far: %d)", asset_id, reason, _shape(value),
+    log.warning("aggregator: refused CM record for asset %s, nothing applied: "
+                "nation pair %s is %s (refused so far: %d)", asset_id, reason,
+                _shape(value),
                 _refused_nation_pairs)
 
 
@@ -376,44 +380,53 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
     asset_id = envelope_json.get("asset_id") or ""
     if not asset_id:
         return
+    # cm-service puts the nation pair at the TOP level of asset-cm-state;
+    # `provenance` is an older shape, read only when neither key is there.
+    # An unlabelled row sends "" and [] (never null), so only a non-empty
+    # nation labels the row. For a labelled row `[]` is a real value
+    # (released to no other nation) and replaces the earlier list. A missing
+    # or null releasable_to reads as [].
+    #
+    # A bad pair refuses the WHOLE record: nothing from it is applied, not the
+    # status, lifecycle, update time or source edge either, and the refusal
+    # is counted and logged by shape only. The asset then looks as old as its
+    # last good record; a first record that is refused stores no row at all.
+    # Bad means: a nation that is not a string; a releasable_to that is not
+    # a list of strings (a string, number, bool, object, or a list holding a
+    # non-string) beside a nation; or a non-empty releasable_to with no
+    # nation.
+    pair = envelope_json
+    if "originator_nation" not in pair and "releasable_to" not in pair:
+        pair = envelope_json.get("provenance") or {}
+    nation = pair.get("originator_nation")
+    release = pair.get("releasable_to")
+    labelled = False
+    if nation is not None and not isinstance(nation, str):
+        _note_refused_pair(asset_id, "originator_nation", nation)
+        return
+    if not nation:
+        # No nation. An unlabelled row (empty or null release) is normal and
+        # silent; a non-empty release with no nation is a lone release.
+        if not _is_empty_release(release):
+            _note_refused_pair(
+                asset_id, "releasable_to (with no originator_nation)", release)
+            return
+    else:
+        if release is None:
+            release = []
+        if not (isinstance(release, list)
+                and all(isinstance(x, str) for x in release)):
+            _note_refused_pair(asset_id, "releasable_to", release)
+            return
+        labelled = True
     state = assets_latest[asset_id]
     state.cm_overall_status = int(envelope_json.get("overall_status") or 0)
     state.cm_lifecycle = int(envelope_json.get("lifecycle") or 0)
     state.last_updated_ns = int(time.time() * 1_000_000_000)
     state.last_source_edge_id = envelope_json.get("edge_id") or state.last_source_edge_id
-    # cm-service puts the nation pair at the TOP level of asset-cm-state;
-    # `provenance` is an older shape, read only when neither key is there.
-    # An unlabelled row sends "" and [] (never null), so only a non-empty
-    # nation labels the row. For a labelled row `[]` is a real value
-    # (released to no other nation) and replaces the earlier list. The pair
-    # is all or nothing: a releasable_to that is not a list of strings (a
-    # string, number, bool, object, or a list holding a non-string) refuses
-    # the whole pair, leaves both earlier fields alone, and is counted and
-    # logged by shape only; so are a nation that is not a string and a
-    # non-empty releasable_to with no nation. A missing or null releasable_to reads as [].
-    pair = envelope_json
-    if "originator_nation" not in pair and "releasable_to" not in pair:
-        pair = envelope_json.get("provenance") or {}
-    nation = pair.get("originator_nation")
-    if nation is not None and not isinstance(nation, str):
-        # Present but not a string: dropped, counted by type.
-        _note_refused_pair(asset_id, "originator_nation", nation)
-    elif not nation:
-        # No nation. An unlabelled row (empty or null release) is normal and
-        # silent; a non-empty release with no nation is a lone release.
-        release = pair.get("releasable_to")
-        if not _is_empty_release(release):
-            _note_refused_pair(
-                asset_id, "releasable_to (with no originator_nation)", release)
-    else:
-        release = pair.get("releasable_to")
-        if release is None:
-            release = []
-        if isinstance(release, list) and all(isinstance(x, str) for x in release):
-            state.originator_nation = nation
-            state.releasable_to = list(release)
-        else:
-            _note_refused_pair(asset_id, "releasable_to", release)
+    if labelled:
+        state.originator_nation = nation
+        state.releasable_to = list(release)
     assets_latest[asset_id] = state
 
 
