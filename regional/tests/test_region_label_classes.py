@@ -350,9 +350,9 @@ def _factor_rows(rig):
     return out
 
 
-def test_label_class_row_is_not_cut_to_top_n():
-    """Twelve factors in one class, with N at its default of 10: all twelve are in the row."""
-    assert agg._TOP_FACTORS_N == 10
+def test_label_class_row_is_not_cut_to_top_n(monkeypatch):
+    """Twelve factors in one class, with N set to 10 here: all twelve are in the row."""
+    monkeypatch.setattr(agg, "_TOP_FACTORS_N", 10)
     agg._LABEL_POLICY = _policy(POLICY_A)
     r = _Rig()
     r.assets["a1"] = _labelled()
@@ -362,8 +362,9 @@ def test_label_class_row_is_not_cut_to_top_n():
     assert row == {f"F{i:02d}": 1 for i in range(12)}
 
 
-def test_factor_below_n_in_every_class_leads_when_rows_are_added():
+def test_factor_below_n_in_every_class_leads_when_rows_are_added(monkeypatch):
     """X ranks 11th in each of two classes and first in the region. Adding the two rows must show it."""
+    monkeypatch.setattr(agg, "_TOP_FACTORS_N", 10)
     agg._LABEL_POLICY = _policy(POLICY_A)
     r = _Rig()
     for cls, dims in (("p", _dims()), ("q", _dims(holder=["H1"]))):
@@ -385,7 +386,8 @@ def test_factor_below_n_in_every_class_leads_when_rows_are_added():
     assert max(added.values()) == 4 and [f for f, c in added.items() if c == 4] == ["X"]
 
 
-def test_nation_mode_keeps_its_top_n_cut():
+def test_nation_mode_keeps_its_top_n_cut(monkeypatch):
+    monkeypatch.setattr(agg, "_TOP_FACTORS_N", 10)
     r = _Rig()
     st = agg.AssetState(originator_nation="ATL", releasable_to=["ATL"])
     st.logistics_factors = [(f"F{i:02d}", "HIGH") for i in range(12)]

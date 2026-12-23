@@ -700,8 +700,12 @@ async def _emit_class(
     # Sort by count, descending. A label class row carries every factor's
     # count (ADR-0055 §3a): a reader admitted to several classes adds the rows
     # and ranks afterwards, and a cut per class would drop a factor that leads
-    # the region while ranking below N in each class. The list is bounded by
-    # the factor catalogue. Nation mode keeps its top-N cut.
+    # the region while ranking below N in each class. Nothing caps the row:
+    # it holds one entry per distinct factor id in the latest status of the
+    # class's assets. The ids are free text set by the edge evaluators, and
+    # there is no catalogue of them to check against, so the row's size
+    # follows what the edges report. An id leaves the row when no asset's
+    # latest status carries it. Nation mode keeps its top-N cut.
     sorted_factors = sorted(
         factor_counts.items(),
         key=lambda kv: kv[1]["count"],
