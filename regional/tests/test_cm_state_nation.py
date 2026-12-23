@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 import aggregator_app as agg
 
 
@@ -79,3 +81,100 @@ def test_status_and_lifecycle_still_set():
 def test_effective_audience_after_top_level_pair():
     st = _apply(_FakeTable(), originator_nation="GBR", releasable_to=["USA"])
     assert agg._effective_audience(st) == frozenset({"GBR", "USA"})
+
+
+# --- shapes the first set did not cover ---------------------------------------------------
+def test_top_level_release_list_without_a_nation_applies_nothing():
+    # Neither key's absence sends the reader to provenance: with one top-level
+    # key present, provenance is not consulted, and with no nation nothing is set.
+    st = _apply(_table(), releasable_to=["DEU"],
+                provenance={"originator_nation": "GBR", "releasable_to": ["USA"]})
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+
+
+def test_nation_without_a_list_replaces_the_earlier_list_with_empty():
+    st = _apply(_table(), originator_nation="GBR")
+    assert (st.originator_nation, st.releasable_to) == ("GBR", [])
+
+
+def test_provenance_nation_without_a_list_also_empties_the_release():
+    st = _apply(_table(), provenance={"originator_nation": "GBR"})
+    assert (st.originator_nation, st.releasable_to) == ("GBR", [])
+
+
+def test_top_level_pair_wins_over_provenance_when_both_are_present():
+    st = _apply(_FakeTable(), originator_nation="GBR", releasable_to=["USA"],
+                provenance={"originator_nation": "DEU", "releasable_to": ["ITA"]})
+    assert (st.originator_nation, st.releasable_to) == ("GBR", ["USA"])
+
+
+def test_unlabelled_top_level_row_does_not_fall_back_to_provenance():
+    st = _apply(_table(), originator_nation="", releasable_to=[],
+                provenance={"originator_nation": "DEU", "releasable_to": ["ITA"]})
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+
+
+def test_a_nation_that_is_not_a_string_is_ignored():
+    for bad in (7, ["GBR"], {"n": "GBR"}, True):
+        st = _apply(_table(), originator_nation=bad, releasable_to=["DEU"])
+        assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+
+
+def test_release_items_that_are_not_strings_are_made_strings():
+    st = _apply(_FakeTable(), originator_nation="GBR", releasable_to=["USA", 5, None])
+    assert st.releasable_to == ["USA", "5", "None"]
+
+
+def test_known_gap_release_that_is_a_string_is_split_into_characters():
+    # KNOWN GAP: a releasable_to that is a string, not a list, should be
+    # ignored (or refused), not turned into one "nation" per character.
+    # Today "USA" becomes ["U", "S", "A"].
+    st = _apply(_FakeTable(), originator_nation="GBR", releasable_to="USA")
+    assert st.releasable_to == ["U", "S", "A"]
+
+
+def test_known_gap_release_that_is_a_number_raises_out_of_the_reader():
+    # KNOWN GAP: a releasable_to that is a number should not raise out of the
+    # reader (the nation was already set on the state when it does, and the
+    # row is not written back). Today it is a TypeError.
+    t = _FakeTable()
+    with pytest.raises(TypeError):
+        _apply(t, originator_nation="GBR", releasable_to=5)
+    assert "a1" not in t
+
+
+def test_release_that_is_an_object_gives_its_keys():
+    st = _apply(_FakeTable(), originator_nation="GBR", releasable_to={"USA": 1})
+    assert st.releasable_to == ["USA"]
+
+
+# The record cm-service publishes on asset-cm-state is dataclasses.asdict of its
+# as-maintained record: the pair is at the top level, beside the rest.
+CM_SERVICE_RECORD = {
+    "asset_id": "asset-t-0001", "baseline_id": "BL-T-1", "as_of_ns": 1700000500000000000,
+    "installed": [{"slot_id": "engine", "ci_id": "ci-t-1", "installed_at_ns": 1700000000000000000},
+                  {"slot_id": "transmission", "ci_id": "ci-t-2", "installed_at_ns": 0}],
+    "mod_status": [{"mod_id": "MWO-T-1", "state": 2, "applied_at_ns": 1700000000000000000,
+                    "applied_by_work_order": ""}],
+    "discrepancies": [], "overall_status": 1, "lifecycle": 1, "last_alerted_status": 0,
+    "manual_discrepancies": [], "edge_id": "edge-a", "region_id": "region-a",
+    "originator_nation": "ATL", "releasable_to": ["BDR"],
+}
+
+
+def test_the_record_cm_service_publishes_is_read():
+    t = _FakeTable()
+    _run(agg._apply_cm_state(dict(CM_SERVICE_RECORD), t))
+    st = t["asset-t-0001"]
+    assert (st.originator_nation, st.releasable_to) == ("ATL", ["BDR"])
+    assert (st.cm_overall_status, st.cm_lifecycle) == (1, 1)
+    assert st.last_source_edge_id == "edge-a"
+
+
+def test_the_record_cm_service_publishes_when_unlabelled_leaves_the_pair():
+    t = _FakeTable()
+    t["asset-t-0001"] = _table().pop("a1")
+    rec = {**CM_SERVICE_RECORD, "originator_nation": "", "releasable_to": []}
+    _run(agg._apply_cm_state(rec, t))
+    st = t["asset-t-0001"]
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
