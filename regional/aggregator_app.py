@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from datetime import timedelta
@@ -247,7 +248,11 @@ async def _dispatch_envelope(
         # for forward-compat), unwrap it here.
         try:
             envelope_json = json.loads(env.asset_cm_state_json)
-        except Exception:
+        except Exception as exc:
+            _note_bad_cm_json(asset_id, exc)
+            return
+        if not isinstance(envelope_json, dict):
+            _note_bad_cm_json(asset_id, envelope_json)
             return
         await _apply_cm_state(envelope_json, assets_latest)
     elif payload == "operational_claim":
@@ -341,14 +346,70 @@ async def _apply_operational_claim(env, assets_latest) -> None:
 
 
 _refused_nation_pairs = 0
+_refused_cm_values = 0
+_bad_cm_json = 0
 
 
 def refused_nation_pairs() -> int:
     """How many CM records `_apply_cm_state` has refused for a bad nation pair.
 
-    Each refusal drops the whole record, so this is also the count of
-    asset-cm-state records dropped since start."""
+    Each refusal drops the whole record. The records dropped since start are
+    this count, plus `refused_cm_values()`, plus `bad_cm_json()`."""
     return _refused_nation_pairs
+
+
+def refused_cm_values() -> int:
+    """How many CM records `_apply_cm_state` has refused because the status
+    or the lifecycle is not an integer. Each refusal drops the whole record."""
+    return _refused_cm_values
+
+
+def bad_cm_json() -> int:
+    """How many enveloped CM records were dropped because their JSON did not
+    parse, or did not parse to an object."""
+    return _bad_cm_json
+
+
+def _note_bad_cm_json(asset_id: str, what) -> None:
+    """Count and log an enveloped CM record whose JSON is unusable.
+
+    Shape only: the exception's type, or the parsed value's type, never the
+    text or the value."""
+    global _bad_cm_json
+    _bad_cm_json += 1
+    log.warning("aggregator: dropped enveloped CM record for asset %s: its JSON "
+                "%s (dropped so far: %d)", asset_id,
+                ("did not parse: " + type(what).__name__)
+                if isinstance(what, Exception)
+                else "parsed to " + type(what).__name__ + ", not an object",
+                _bad_cm_json)
+
+
+def _cm_int(value) -> int | None:
+    """The integer a status or lifecycle field carries, or None if it is not one.
+
+    Missing or null reads as 0, as before. An int is itself. A float is
+    accepted only when it is finite and whole. A bool, a string (even of
+    digits), a list or an object is not an integer."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _note_refused_value(asset_id: str, field: str, value) -> None:
+    """Count and log a record dropped for a status or lifecycle that is not
+    an integer. Shape only: never the value."""
+    global _refused_cm_values
+    _refused_cm_values += 1
+    log.warning("aggregator: refused CM record for asset %s, nothing applied: "
+                "%s is %s, not an integer (refused so far: %d)", asset_id,
+                field, _shape(value), _refused_cm_values)
 
 
 def _shape(value) -> str:
@@ -395,6 +456,18 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
     # a list of strings (a string, number, bool, object, or a list holding a
     # non-string) beside a nation; or a non-empty releasable_to with no
     # nation.
+    # A status or lifecycle that is not an integer refuses the whole record
+    # too, checked before the row is read, so no conversion can raise out of
+    # the agent loop.
+    status = _cm_int(envelope_json.get("overall_status"))
+    if status is None:
+        _note_refused_value(asset_id, "overall_status",
+                            envelope_json.get("overall_status"))
+        return
+    lifecycle = _cm_int(envelope_json.get("lifecycle"))
+    if lifecycle is None:
+        _note_refused_value(asset_id, "lifecycle", envelope_json.get("lifecycle"))
+        return
     pair = envelope_json
     if "originator_nation" not in pair and "releasable_to" not in pair:
         pair = envelope_json.get("provenance") or {}
@@ -420,8 +493,8 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
             return
         labelled = True
     state = assets_latest[asset_id]
-    state.cm_overall_status = int(envelope_json.get("overall_status") or 0)
-    state.cm_lifecycle = int(envelope_json.get("lifecycle") or 0)
+    state.cm_overall_status = status
+    state.cm_lifecycle = lifecycle
     state.last_updated_ns = int(time.time() * 1_000_000_000)
     state.last_source_edge_id = envelope_json.get("edge_id") or state.last_source_edge_id
     if labelled:
