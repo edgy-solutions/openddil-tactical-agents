@@ -95,7 +95,7 @@ def test_the_refusal_log_names_the_field_and_type_and_not_the_value(caplog):
     assert "lifecycle is list" in text
     assert "nothing applied" in text and "a1" in text
     assert SECRET not in text and "ZQXJ" not in text
-    assert str(agg.refused_cm_values()) in text
+    assert "(refused so far: %d)" % agg.refused_cm_values() in text
 
 
 # --- the envelope path -----------------------------------------------------
@@ -131,7 +131,7 @@ def test_the_json_log_carries_the_type_and_not_the_text(caplog):
     assert "did not parse: JSONDecodeError" in text
     assert "parsed to list, not an object" in text
     assert SECRET not in text and "ZQXJ" not in text and "not json" not in text
-    assert str(agg.bad_cm_json()) in text
+    assert "(dropped so far: %d)" % agg.bad_cm_json() in text
 
 
 def test_good_enveloped_json_still_applies():
@@ -148,3 +148,137 @@ def test_an_enveloped_record_with_a_bad_value_is_refused_not_raised():
     _dispatch(table, '{"asset_id": "a1", "overall_status": "x", "lifecycle": 3}')
     _unchanged(table["a1"])
     assert agg.refused_cm_values() == before + 1
+
+
+# --- the asset_id and the provenance ----------------------------------------
+
+def _dropped():
+    """Every CM record dropped since start, by the counters' own sum."""
+    return (agg.refused_nation_pairs() + agg.refused_cm_values()
+            + agg.bad_cm_json() + agg.bad_cm_asset_ids())
+
+
+# Not a non-empty string: missing or null, empty, a number (0 included), a
+# bool, a list, an object.
+BAD_ASSET_IDS = [None, "", 0, 5, 1.5, True, False, [], ["a1"], {}, {"a": 1}]
+
+
+@pytest.mark.parametrize("bad", BAD_ASSET_IDS)
+def test_an_asset_id_that_is_not_a_non_empty_string_refuses_the_record(bad):
+    before, all_before = agg.bad_cm_asset_ids(), _dropped()
+    table = _table()
+    _run(agg._apply_cm_state(
+        {"asset_id": bad, "overall_status": 2, "lifecycle": 3,
+         "originator_nation": "GBR", "releasable_to": ["DEU"]}, table))
+    assert list(table) == ["a1"]
+    _unchanged(table["a1"])
+    assert agg.bad_cm_asset_ids() == before + 1
+    assert _dropped() == all_before + 1
+
+
+def test_a_record_with_no_asset_id_key_is_counted():
+    before = agg.bad_cm_asset_ids()
+    table = _FakeTable()
+    _run(agg._apply_cm_state({"overall_status": 2, "lifecycle": 3}, table))
+    assert dict(table) == {}
+    assert agg.bad_cm_asset_ids() == before + 1
+
+
+# Read only when the top level has neither key. Missing or null is no pair.
+BAD_PROVENANCE = ["GBR", "", 5, True, [], ["GBR", ["DEU"]]]
+
+
+@pytest.mark.parametrize("bad", BAD_PROVENANCE)
+def test_a_provenance_that_is_not_an_object_refuses_the_whole_record(bad):
+    pairs, all_before = agg.refused_nation_pairs(), _dropped()
+    st = _apply(_table(), edge_id="edge-new", provenance=bad)
+    _unchanged(st)
+    assert agg.refused_nation_pairs() == pairs + 1
+    assert _dropped() == all_before + 1
+
+
+def test_a_first_ever_record_with_a_bad_provenance_stores_no_row():
+    table = _FakeTable()
+    _run(agg._apply_cm_state(
+        {"asset_id": "a1", "overall_status": 2, "lifecycle": 3,
+         "provenance": "GBR"}, table))
+    assert "a1" not in table
+
+
+def test_a_null_provenance_is_no_pair_and_the_record_applies():
+    pairs = agg.refused_nation_pairs()
+    st = _apply(_table(), provenance=None)
+    assert (st.cm_overall_status, st.cm_lifecycle) == (2, 3)
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+    assert agg.refused_nation_pairs() == pairs
+
+
+def test_a_provenance_is_not_read_when_the_top_level_has_the_pair():
+    pairs = agg.refused_nation_pairs()
+    st = _apply(_table(), originator_nation="GBR", releasable_to=["DEU"],
+                provenance="not read")
+    assert (st.originator_nation, st.releasable_to) == ("GBR", ["DEU"])
+    assert agg.refused_nation_pairs() == pairs
+
+
+def test_an_envelope_with_an_empty_asset_id_and_a_cm_record_is_counted():
+    before, all_before = agg.bad_cm_asset_ids(), _dropped()
+    table = _table()
+    _run(agg._dispatch_envelope(
+        _envelope('{"asset_id": "a1", "overall_status": 2, "lifecycle": 3}',
+                  asset_id=""), table))
+    _unchanged(table["a1"])
+    assert agg.bad_cm_asset_ids() == before + 1
+    assert _dropped() == all_before + 1
+
+
+def test_an_envelope_with_an_empty_asset_id_and_another_payload_is_counted():
+    before, cm_before = agg.envelopes_without_asset_id(), _dropped()
+    env = inp_pb.RegionalAggregatorInput()
+    env.logistics_status.SetInParent()
+    table = _table()
+    _run(agg._dispatch_envelope(env, table))
+    _unchanged(table["a1"])
+    assert agg.envelopes_without_asset_id() == before + 1
+    assert _dropped() == cm_before
+
+
+def test_the_counters_add_up_to_every_cm_record_dropped():
+    """One record of each kind of fault, and two faults in one record: the
+    sum moves by one per record."""
+    all_before = _dropped()
+    table = _table()
+    records = [
+        {"asset_id": "a1", "overall_status": "x"},
+        {"asset_id": "a1", "lifecycle": [1]},
+        {"asset_id": "a1", "originator_nation": 5},
+        {"asset_id": "a1", "provenance": "GBR"},
+        {"asset_id": 7},
+        {"asset_id": [SECRET], "overall_status": "x", "provenance": 5},
+    ]
+    for r in records:
+        _run(agg._apply_cm_state(r, table))
+    _dispatch(table, "{not json")
+    _run(agg._dispatch_envelope(_envelope("{}", asset_id=""), table))
+    _unchanged(table["a1"])
+    assert _dropped() == all_before + len(records) + 2
+
+
+def test_the_asset_id_and_provenance_logs_carry_the_type_and_not_the_value(caplog):
+    with caplog.at_level("WARNING", logger=LOGGER):
+        _run(agg._apply_cm_state({"asset_id": [SECRET]}, _table()))
+        _run(agg._apply_cm_state({"asset_id": None}, _table()))
+        _apply(_table(), provenance=SECRET)
+        env = inp_pb.RegionalAggregatorInput()
+        env.logistics_status.SetInParent()
+        _run(agg._dispatch_envelope(env, _table()))
+    lines = _warnings(caplog)
+    text = "\n".join(lines)
+    assert len(lines) == 4
+    assert "the record's asset_id is list, not a non-empty string" in text
+    assert "the record's asset_id is missing or null" in text
+    assert "nation pair provenance (not an object) is str" in text
+    assert "dropped envelope with payload logistics_status" in text
+    assert "(refused so far: %d)" % agg.bad_cm_asset_ids() in text
+    assert "(dropped so far: %d)" % agg.envelopes_without_asset_id() in text
+    assert SECRET not in text and "ZQXJ" not in text

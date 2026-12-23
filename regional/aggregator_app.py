@@ -227,9 +227,16 @@ async def _dispatch_envelope(
     assets_latest,
 ) -> None:
     asset_id = env.asset_id or ""
-    if not asset_id:
-        return
     payload = env.WhichOneof("payload")
+    if not asset_id:
+        # Counted, never dropped silently. A CM record is counted with the
+        # other refused CM records, so their counters add up to every CM
+        # record dropped.
+        if payload == "asset_cm_state_json":
+            _note_bad_cm_asset_id("the envelope's", "")
+        else:
+            _note_envelope_without_asset_id(payload)
+        return
     if payload == "logistics_status":
         await _apply_logistics_status(env, assets_latest)
     elif payload == "derived_sustainment":
@@ -348,13 +355,18 @@ async def _apply_operational_claim(env, assets_latest) -> None:
 _refused_nation_pairs = 0
 _refused_cm_values = 0
 _bad_cm_json = 0
+_bad_cm_asset_ids = 0
+_envelopes_without_asset_id = 0
 
 
 def refused_nation_pairs() -> int:
-    """How many CM records `_apply_cm_state` has refused for a bad nation pair.
+    """How many CM records `_apply_cm_state` has refused for a bad nation pair,
+    or for a `provenance` it read that is not an object.
 
-    Each refusal drops the whole record. The records dropped since start are
-    this count, plus `refused_cm_values()`, plus `bad_cm_json()`."""
+    Each refusal drops the whole record, and each dropped CM record is
+    counted once, under its first fault. The CM records dropped since start
+    are this count, plus `refused_cm_values()`, `bad_cm_json()` and
+    `bad_cm_asset_ids()`."""
     return _refused_nation_pairs
 
 
@@ -368,6 +380,40 @@ def bad_cm_json() -> int:
     """How many enveloped CM records were dropped because their JSON did not
     parse, or did not parse to an object."""
     return _bad_cm_json
+
+
+def bad_cm_asset_ids() -> int:
+    """How many CM records were dropped because an asset_id was not a
+    non-empty string: the envelope's (empty), or the record's own (missing,
+    empty, or not a string)."""
+    return _bad_cm_asset_ids
+
+
+def envelopes_without_asset_id() -> int:
+    """How many envelopes with a payload other than a CM record were dropped
+    because their asset_id was empty."""
+    return _envelopes_without_asset_id
+
+
+def _note_bad_cm_asset_id(whose: str, value) -> None:
+    """Count and log a CM record dropped for its asset_id. Type only."""
+    global _bad_cm_asset_ids
+    _bad_cm_asset_ids += 1
+    log.warning("aggregator: refused CM record, nothing applied: %s asset_id "
+                "is %s, not a non-empty string (refused so far: %d)", whose,
+                "missing or null" if value is None
+                else "an empty string" if value == ""
+                else _shape(value),
+                _bad_cm_asset_ids)
+
+
+def _note_envelope_without_asset_id(payload) -> None:
+    """Count and log an envelope dropped for an empty asset_id."""
+    global _envelopes_without_asset_id
+    _envelopes_without_asset_id += 1
+    log.warning("aggregator: dropped envelope with payload %s: its asset_id "
+                "is empty (dropped so far: %d)", payload,
+                _envelopes_without_asset_id)
 
 
 def _note_bad_cm_json(asset_id: str, what) -> None:
@@ -438,8 +484,11 @@ def _is_empty_release(release) -> bool:
 
 
 async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
-    asset_id = envelope_json.get("asset_id") or ""
-    if not asset_id:
+    # An asset_id that is not a non-empty string refuses the record, counted
+    # and logged by type: a list or an object could not key the table.
+    asset_id = envelope_json.get("asset_id")
+    if not isinstance(asset_id, str) or not asset_id:
+        _note_bad_cm_asset_id("the record's", asset_id)
         return
     # cm-service puts the nation pair at the TOP level of asset-cm-state;
     # `provenance` is an older shape, read only when neither key is there.
@@ -458,7 +507,8 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
     # nation.
     # A status or lifecycle that is not an integer refuses the whole record
     # too, checked before the row is read, so no conversion can raise out of
-    # the agent loop.
+    # the agent loop. So does a `provenance` that is read and is not an
+    # object; a missing or null one reads as no pair.
     status = _cm_int(envelope_json.get("overall_status"))
     if status is None:
         _note_refused_value(asset_id, "overall_status",
@@ -470,7 +520,12 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
         return
     pair = envelope_json
     if "originator_nation" not in pair and "releasable_to" not in pair:
-        pair = envelope_json.get("provenance") or {}
+        pair = envelope_json.get("provenance")
+        if pair is None:
+            pair = {}
+        elif not isinstance(pair, dict):
+            _note_refused_pair(asset_id, "provenance (not an object)", pair)
+            return
     nation = pair.get("originator_nation")
     release = pair.get("releasable_to")
     labelled = False
