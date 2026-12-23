@@ -554,11 +554,23 @@ async def _emit_rollups(
     out_withheld_tally,
 ) -> None:
     snapshot = list(assets_latest.items())
-    if not snapshot and not emitted:
-        # Cold start — projector cold-state surfaces "Awaiting first
-        # emission..." in the UI. Skip emit until at least one asset has
-        # been observed. (An empty snapshot WITH emitted partials is not
-        # cold start: every class we emitted has vanished and must retire.)
+    # An empty table with nothing emitted is one of two cases.
+    #  - Cold start: this process has sent no tally for the region. Skip the
+    #    emit until an asset has been observed; the projector shows "Awaiting
+    #    first emission..." and a reader takes no record to mean unknown, not
+    #    zero. (An empty snapshot WITH emitted partials is not cold start:
+    #    every class we emitted has vanished and must retire.)
+    #  - Emptied: label mode, and this process has sent a tally for this
+    #    region. Every contributor may have been withheld, so no class row was
+    #    ever emitted, and the last tally on the topic would stay non-zero. So
+    #    a zero tally goes out for each such output, every sweep while the
+    #    table stays empty (see below).
+    # Not covered: after a restart with an empty table this process has no
+    # memory of an earlier tally, so it takes the cold-start path and the
+    # stale tally stays on the topic.
+    emptied = (not snapshot and not emitted and _LABEL_POLICY is not None
+               and any(r == region_id for r, _o in _TALLY_SENT))
+    if not snapshot and not emitted and not emptied:
         return
 
     if _LABEL_POLICY is not None and tally_pb is None:
@@ -571,6 +583,14 @@ async def _emit_rollups(
     now_ns = int(time.time() * 1_000_000_000)
     now_ts = Timestamp()
     now_ts.FromNanoseconds(now_ns)
+
+    if emptied:
+        for output in _TALLY_OUTPUT_ORDER:
+            if (region_id, output) in _TALLY_SENT:
+                await _emit_tally(region_id=region_id, output=output,
+                                  withheld={}, now_ts=now_ts,
+                                  out=out_withheld_tally)
+        return
 
     # ONE PARTIAL PER RELEASABILITY CLASS. Every emission below is computed
     # over ONE class's contributors only, so no number ever contains data its
@@ -828,6 +848,11 @@ def _log_withheld(region_id: str, output: str, withheld: dict) -> None:
 
 _TALLY_ROLLUP = {"fleet": "FLEET_SUMMARY", "factors": "TOP_FACTORS",
                  "wear": "WEAR_TRENDS"}
+# The sweep's output order, fixed.
+_TALLY_OUTPUT_ORDER = ("fleet", "factors", "wear")
+# The (region_id, output) pairs this process has handed a tally to the send
+# for. In process memory only; never cleared.
+_TALLY_SENT: set = set()
 # A reason name in the tally: a fixed lower-case word, never built from data.
 _REASON_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _REASON_REFUSED = "reason_name_refused"
@@ -837,13 +862,17 @@ def _tally_reasons(withheld: dict) -> dict:
     """The map that goes into the tally. A count that is not a positive int
     is left out. A reason that is a plain name keeps it; the count of any
     other reason is added under reason_name_refused. The log line for refused
-    names holds counts and lengths, never a name: it may hold record text."""
+    names holds counts and lengths, never a name: it may hold record text.
+    One more error line says how many counts were left out, when any were;
+    it holds that number only."""
     out: dict = {}
     refused = 0
     refused_total = 0
     lengths = []
+    left_out = 0
     for reason, n in withheld.items():
         if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+            left_out += 1
             continue
         if isinstance(reason, str) and _REASON_NAME.fullmatch(reason):
             out[reason] = out.get(reason, 0) + n
@@ -857,6 +886,9 @@ def _tally_reasons(withheld: dict) -> dict:
                   "contributors counted under it; name lengths (-1 for not "
                   "a string): %s", refused, _REASON_REFUSED, refused_total,
                   lengths)
+    if left_out:
+        log.error("aggregator: %d withheld counts left out of the tally "
+                  "(not a positive whole number)", left_out)
     return out
 
 
@@ -874,6 +906,7 @@ async def _emit_tally(*, region_id: str, output: str, withheld: dict,
     msg.observed_at.CopyFrom(now_ts)
     _stamp_provenance(msg.provenance, region_id, now_ts)
     rollup = tally_pb.RegionRollup.Name(msg.rollup)[len("REGION_ROLLUP_"):].lower()
+    _TALLY_SENT.add((region_id, output))
     await _send_row(out, region_id=region_id, stream="tally", cls=rollup,
                     value=msg.SerializeToString(),
                     entries=len(msg.withheld_by_reason),

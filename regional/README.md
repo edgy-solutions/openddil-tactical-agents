@@ -281,7 +281,8 @@ id, no label, no other fact about the contributors left out.
   other name is added under the word `reason_name_refused`, and the log
   gets one error line with how many names were refused, their total count
   and the length of each, never the name. A count that is not a positive
-  whole number is left out.
+  whole number is left out, and the log gets one error line with the number
+  of counts left out and nothing else about them.
 - **Sending.** A tally goes through the same send as a class row. A tally the
   producer refuses, a delivery that fails and a delivery nobody reports are
   counted and logged as for a class row, under stream `tally` with the rollup
@@ -291,6 +292,20 @@ id, no label, no other fact about the contributors left out.
   the log. After a change from label mode to nation mode the last tallies stay
   on the topic with their old time, and nothing retires them. A tally is never
   written into the table of emitted partials.
+- **A tally at every sweep once one was sent.** Once a process has sent a
+  tally for a rollup, it sends one for that rollup at every sweep, also when
+  the table of assets is empty (an empty map and a total of 0). A process
+  that has never sent a tally sends nothing on an empty table. After a
+  restart with an empty table the process has no memory of an earlier tally,
+  so the earlier tally stays on the topic.
+- **Who reads it.** The topic is for the rollup's owner only. Until a
+  gateway route for it exists, any client that can read the root broker's
+  topics can read it.
+- **A region that stops.** A region whose aggregator stops leaves its last
+  tally on the topic. Nothing retires a tally.
+- **What the tally does not carry.** The wear drop count and the two send
+  counts (rows not sent, deliveries unknown) are in the log and in the
+  process only.
 - **The message must exist.** Label mode refuses to start when the contracts
   package has no `region_withheld_tally_pb2` module. Nation mode starts with
   such a package.

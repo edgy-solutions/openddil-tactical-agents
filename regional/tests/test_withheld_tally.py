@@ -4,19 +4,20 @@ The tally holds the contributors a rollup left out of every class row, as
 counts by reason and nothing else. Offline, in the style of
 test_rollup_row_not_sent.py: fake topics record (key, value).
 
-Reasons the aggregator itself can produce, and how test 9 reaches them:
-input_unlabelled_<input> for logistics, sustainment, claim and cm,
-earlier_entry_<input> for each input, no_input, other_policy and
-label_body_not_admissible. Every one of them is reached from a record here;
-none is left out.
+Test 9 reaches the aggregator's own reasons from records, and checks the
+words the code and the labels library can produce against the tally's name
+rule; see its docstring for what it covers.
 
 Run with: pytest regional/tests/test_withheld_tally.py -v
 """
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
 import json
 import logging
+import textwrap
 
 import pytest
 from faust.exceptions import ProducerSendError
@@ -26,6 +27,9 @@ tally_pb = pytest.importorskip("openddil.regional.v1.region_withheld_tally_pb2")
 from openddil.regional.v1 import region_fleet_summary_pb2 as fs_pb  # noqa: E402
 
 import aggregator_app as agg  # noqa: E402
+from openddil_labels import admission as lib_admission  # noqa: E402
+from openddil_labels import lk2 as lib_lk2  # noqa: E402
+from openddil_labels import rollup as lib_rollup  # noqa: E402
 from openddil_labels.lk2 import compile_label  # noqa: E402
 from tests._slots import INPUTS, fill_slots  # noqa: E402
 from tests.test_outputs_by_input_label import _asset, _put  # noqa: E402
@@ -114,7 +118,7 @@ class _Rig:
 def _label_mode():
     agg._LABEL_POLICY = _policy(POLICY_A)
     for name in ("_ROWS_NOT_SENT", "_ROWS_DELIVERY_UNKNOWN", "_ROW_PENDING",
-                 "_EARLIER_ENTRY_LOGGED"):
+                 "_EARLIER_ENTRY_LOGGED", "_TALLY_SENT"):
         getattr(agg, name).clear()
     yield
     agg._LABEL_POLICY = None
@@ -280,8 +284,42 @@ def test_a_reason_with_data_in_it_never_reaches_the_tally(monkeypatch):
         assert m.withheld_total == 3
 
 
+LIBRARY_NAMES = [
+    (lib_admission, n) for n in (
+        "DIMENSION_UNDECLARED", "DIMENSION_MISSING", "VALUE_OUT_OF_VOCABULARY",
+        "HIERARCHICAL_EMPTY", "VALUE_MALFORMED", "DIMENSION_AMBIGUOUS")
+] + [(lib_rollup, "NO_LABEL")] + [
+    (lib_lk2, n) for n in (
+        "NO_POLICY", "POLICY_ID_NOT_URN_OID", "DECLARATION_NOT_LK2",
+        "AUTHOR_EMPTY", "ROLLUP_WITH_AUTHOR", "RELEASE_ABSENT",
+        "LIFE_MALFORMED", "FORM_IS_LK1")
+]
+
+
+def _output_label_words() -> set:
+    """The string literals _output_label returns as a reason."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(agg._output_label)))
+    words = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Return):
+            for c in ast.walk(node):
+                if (isinstance(c, ast.Constant) and isinstance(c.value, str)
+                        and c.value not in OUTPUTS):
+                    words.add(c.value)
+    return words
+
+
 # 9
 def test_every_reason_the_aggregator_produces_is_a_plain_name():
+    """Reasons reached from records through a whole sweep are plain names,
+    and so is every word the code can produce: the aggregator's own
+    constants and the literals returned by _output_label, and each refusal
+    name of the labels library under the class_key_ prefix and bare. The
+    library exports no list of its refusal names, so those are the constants
+    of that name in its source: admission.py (Refused), rollup.py (NO_LABEL)
+    and lk2.py (NoKey). The words come from the code itself, not from a list
+    here; a new constant the library adds to those files is not seen until it
+    is added to LIBRARY_NAMES below."""
     pol = agg._LABEL_POLICY
     key, body = compile_label(
         {"nation": {"author": ["ATL", "BDR"], "release": []},
@@ -330,6 +368,17 @@ def test_every_reason_the_aggregator_produces_is_a_plain_name():
     expected |= {f"earlier_entry_{n}" for n in INPUTS}
     expected |= {"no_input", "other_policy", "label_body_not_admissible"}
     assert expected <= seen, expected - seen
+    # The words the code can produce, taken from the code.
+    own = {agg.OTHER_POLICY, agg.NOT_ADMISSIBLE}
+    own |= _output_label_words()
+    assert {"no_input", "high_water_failed"} <= own
+    lib = {getattr(mod, name) for mod, name in LIBRARY_NAMES}
+    assert len(lib) == len(LIBRARY_NAMES)
+    words = own | {f"class_key_{w}" for w in lib} | lib
+    for word in sorted(words):
+        assert agg._REASON_NAME.fullmatch(word), word
+    kept = agg._tally_reasons({w: 1 for w in words})
+    assert kept == {w: 1 for w in words}
 
 
 # 10
@@ -381,3 +430,138 @@ def test_tally_bytes_hold_no_asset_id():
     for _k, raw in r.tally.sent:
         for aid in r.assets:
             assert aid.encode() not in raw
+
+
+class _Futs(_Topic):
+    """A tally topic whose deliveries stay open; the test settles them."""
+
+    def __init__(self):
+        super().__init__()
+        self.futs = []
+
+    async def send(self, key, value):
+        self.sent.append((key, value))
+        fut = asyncio.get_running_loop().create_future()
+        self.futs.append(fut)
+        return fut
+
+
+def _sweeps_then_settle(r, settle):
+    """Two sweeps in one loop, then settle the first sweep's deliveries."""
+    async def sweep():
+        await agg._emit_rollups(
+            region_id=REGION, assets_latest=r.assets, emitted=r.emitted,
+            out_fleet_summary=r.fleet, out_top_factors=r.factors,
+            out_wear_trends=r.wear, out_withheld_tally=r.tally)
+        await asyncio.sleep(0)
+
+    async def go():
+        await sweep()
+        first = list(r.tally.futs)
+        assert len(first) == 3
+        await sweep()
+        settle(first)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(go())
+    finally:
+        loop.close()
+
+
+def _tally_counts():
+    return ({k: n for k, n in agg._ROWS_DELIVERY_UNKNOWN.items()
+             if k[0] == "tally"},
+            {k: n for k, n in agg._ROWS_NOT_SENT.items() if k[0] == "tally"})
+
+
+# 14
+def test_all_withheld_then_an_empty_table_sends_a_zero_tally_every_sweep():
+    r = _Rig()
+    for i in range(4):
+        r.assets[f"a{i}"] = fill_slots(
+            _asset(logistics_severity=1, logistics_factors=[("F1", "HIGH")],
+                   sustainment_wear={"engine": {"unit": "h", "rul": 5.0}}),
+            only=["logistics", "sustainment"])
+    r.sweep()
+    assert r.tallies()[KEYS[0]].withheld_total == 4
+    assert not r.emitted
+    r.assets.clear()
+    for _ in range(2):
+        r.sweep()
+        assert not (r.fleet.sent or r.factors.sent or r.wear.sent)
+        tallies = r.tallies()
+        assert [k for k, _ in r.tally.sent] == KEYS
+        for m in tallies.values():
+            assert dict(m.withheld_by_reason) == {}
+            assert m.withheld_total == 0
+            assert m.observed_at.seconds > 0
+
+
+# 15
+def test_a_zero_tally_follows_a_non_zero_one_while_class_rows_go_out():
+    r = _Rig()
+    r.assets["classed"] = _classed()
+    r.assets["late"] = fill_slots(
+        _asset(logistics_severity=1, logistics_factors=[("F1", "HIGH")],
+               sustainment_wear={"engine": {"unit": "h", "rul": 5.0}}),
+        only=["logistics", "sustainment"])
+    r.sweep()
+    first = r.tallies()
+    assert first[KEYS[1]].withheld_total == 1
+    # The withheld contributor gets a usable label.
+    _put(r.assets["late"], "logistics", _dims())
+    _put(r.assets["late"], "sustainment", _dims())
+    r.sweep()
+    assert r.fleet.sent and r.factors.sent and r.wear.sent
+    second = r.tallies()
+    assert list(second) == KEYS
+    for m in second.values():
+        assert dict(m.withheld_by_reason) == {}
+        assert m.withheld_total == 0
+
+
+# 16
+def test_a_tally_counted_unknown_at_the_next_sweep_is_not_counted_again_on_cancel():
+    r = _Rig(tally=_Futs())
+    _mixed(r)
+    _sweeps_then_settle(r, lambda futs: [f.cancel() for f in futs])
+    unknown, not_sent = _tally_counts()
+    assert unknown == {("tally", "delivery_not_reported_by_next_sweep"): 3}
+    assert not_sent == {}
+
+
+# 17
+def test_a_tally_counted_unknown_at_the_next_sweep_and_failing_later_is_also_not_sent():
+    r = _Rig(tally=_Futs())
+    _mixed(r)
+
+    def fail(futs):
+        for f in futs:
+            f.set_exception(ProducerSendError("late failure"))
+
+    _sweeps_then_settle(r, fail)
+    unknown, not_sent = _tally_counts()
+    assert unknown == {("tally", "delivery_not_reported_by_next_sweep"): 3}
+    assert not_sent == {("tally", "ProducerSendError"): 3}
+
+
+# 18
+def test_counts_that_are_not_positive_whole_numbers_are_left_out_and_logged(caplog):
+    names = ("good_reason", "zero_reason", "negative_reason", "true_reason",
+             "string_reason")
+    raw = {names[0]: 2, names[1]: 0, names[2]: -1, names[3]: True,
+           names[4]: "3"}
+    with caplog.at_level(logging.ERROR, logger="faust_regional.aggregator"):
+        out = agg._tally_reasons(raw)
+    assert out == {"good_reason": 2}
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert "4 withheld counts left out" in msg
+    assert not any(n in msg for n in names)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="faust_regional.aggregator"):
+        agg._tally_reasons({"good_reason": 2})
+    assert not caplog.records
