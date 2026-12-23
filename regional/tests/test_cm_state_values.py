@@ -388,4 +388,6 @@ def test_fan_in_bytes_that_do_not_parse_are_counted_and_logged_by_length(
     assert len(lines) == 1
     assert "its bytes did not parse as an envelope" in lines[0]
     assert ", %d bytes (dropped so far: %d)" % (len(raw), before + 1) in lines[0]
+    # The exception's type, never its text, names why the parse failed.
+    assert "envelope: DecodeError, %d bytes" % len(raw) in lines[0]
     assert SECRET not in lines[0]
