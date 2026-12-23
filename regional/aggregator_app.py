@@ -702,7 +702,12 @@ async def _send_row(out, *, region_id: str, stream: str, cls: str,
     DELIVERIES NOBODY REPORTED). Any other exception is raised as before."""
     size = len(value)
     try:
-        pending = await out.send(key=_partial_key(region_id, cls), value=value)
+        # `out` is one of the three rollup topics, handed in by the caller.
+        # The notes name them for tests/test_produces_manifest.py, which
+        # cannot follow a topic passed as an argument.
+        pending = await out.send(  # produces: region-fleet-summary
+            key=_partial_key(region_id, cls),  # produces: region-top-factors
+            value=value)  # produces: region-wear-trends
     except ProducerSendError as exc:
         _row_not_sent(region_id, stream, cls, size, entries,
                       type(exc.__cause__ or exc).__name__)
