@@ -220,3 +220,69 @@ def test_the_record_cm_service_publishes_when_unlabelled_leaves_the_pair():
     _run(agg._apply_cm_state(rec, t))
     st = t["asset-t-0001"]
     assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+
+
+# --- shapes that are dropped but must be counted and logged, by type only ----------------
+LOGGER = "faust_regional.aggregator"
+
+
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize("bad", [424242, True, ["ZZZ"], {"k": "ZZZ"}])
+@pytest.mark.parametrize("where", ["top", "provenance"])
+def test_nation_that_is_not_a_string_is_counted_and_logged_by_type(bad, where, caplog):
+    before = agg.refused_nation_pairs()
+    pair = {"originator_nation": bad, "releasable_to": ["DEU"]}
+    fields = pair if where == "top" else {"provenance": pair}
+    with caplog.at_level("WARNING", logger=LOGGER):
+        st = _apply(_table(), **fields)
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+    assert agg.refused_nation_pairs() == before + 1
+    msgs = _warnings(caplog)
+    assert len(msgs) == 1
+    assert "originator_nation" in msgs[0] and type(bad).__name__ in msgs[0]
+    assert "424242" not in msgs[0] and "ZZZ" not in msgs[0] and "DEU" not in msgs[0]
+
+
+@pytest.mark.parametrize("nation", [None, "", "MISSING"])
+@pytest.mark.parametrize("where", ["top", "provenance"])
+def test_release_without_a_nation_is_counted_and_logged_by_type(nation, where, caplog):
+    before = agg.refused_nation_pairs()
+    pair = {"releasable_to": ["ZZZ"]}
+    if nation != "MISSING":
+        pair["originator_nation"] = nation
+    fields = pair if where == "top" else {"provenance": pair}
+    with caplog.at_level("WARNING", logger=LOGGER):
+        st = _apply(_table(), **fields)
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+    assert agg.refused_nation_pairs() == before + 1
+    msgs = _warnings(caplog)
+    assert len(msgs) == 1
+    assert "releasable_to" in msgs[0] and "originator_nation" in msgs[0] and "list" in msgs[0]
+    assert "ZZZ" not in msgs[0]
+
+
+def test_release_without_a_nation_logs_item_types_not_items(caplog):
+    with caplog.at_level("WARNING", logger=LOGGER):
+        _apply(_table(), releasable_to=["ZZZ", 424242])
+    msgs = _warnings(caplog)
+    assert len(msgs) == 1 and "int" in msgs[0]
+    assert "ZZZ" not in msgs[0] and "424242" not in msgs[0]
+
+
+@pytest.mark.parametrize("fields", [
+    {"originator_nation": "", "releasable_to": []},
+    {},
+    {"originator_nation": None, "releasable_to": None},
+    {"provenance": {"originator_nation": "", "releasable_to": []}},
+    {"provenance": {}},
+])
+def test_unlabelled_row_is_neither_counted_nor_logged(fields, caplog):
+    before = agg.refused_nation_pairs()
+    with caplog.at_level("WARNING", logger=LOGGER):
+        st = _apply(_table(), **fields)
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+    assert agg.refused_nation_pairs() == before
+    assert _warnings(caplog) == []

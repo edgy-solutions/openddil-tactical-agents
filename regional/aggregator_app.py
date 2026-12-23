@@ -348,16 +348,27 @@ def refused_nation_pairs() -> int:
     return _refused_nation_pairs
 
 
-def _note_refused_pair(asset_id: str, release) -> None:
-    """Count and log a refused pair. Shape only: never the value or an item."""
+def _shape(value) -> str:
+    """The type of a value, and for a list the types of its non-string items."""
+    shape = type(value).__name__
+    if isinstance(value, list):
+        shape += " with non-string items of type " + ",".join(sorted(
+            {type(x).__name__ for x in value if not isinstance(x, str)}))
+    return shape
+
+
+def _note_refused_pair(asset_id: str, reason: str, value) -> None:
+    """Count and log a dropped pair. Shape only: never the value or an item."""
     global _refused_nation_pairs
     _refused_nation_pairs += 1
-    shape = type(release).__name__
-    if isinstance(release, list):
-        shape += " with non-string items of type " + ",".join(sorted(
-            {type(x).__name__ for x in release if not isinstance(x, str)}))
-    log.warning("aggregator: refused nation pair for asset %s: releasable_to "
-                "is %s (refused so far: %d)", asset_id, shape, _refused_nation_pairs)
+    log.warning("aggregator: refused nation pair for asset %s: %s is %s "
+                "(refused so far: %d)", asset_id, reason, _shape(value),
+                _refused_nation_pairs)
+
+
+def _is_empty_release(release) -> bool:
+    """None, or an empty list/string/object: what an unlabelled row sends."""
+    return release is None or (hasattr(release, "__len__") and len(release) == 0)
 
 
 async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
@@ -377,12 +388,23 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
     # is all or nothing: a releasable_to that is not a list of strings (a
     # string, number, bool, object, or a list holding a non-string) refuses
     # the whole pair, leaves both earlier fields alone, and is counted and
-    # logged by shape only. A missing or null releasable_to reads as [].
+    # logged by shape only; so are a nation that is not a string and a
+    # non-empty releasable_to with no nation. A missing or null releasable_to reads as [].
     pair = envelope_json
     if "originator_nation" not in pair and "releasable_to" not in pair:
         pair = envelope_json.get("provenance") or {}
     nation = pair.get("originator_nation")
-    if isinstance(nation, str) and nation:
+    if nation is not None and not isinstance(nation, str):
+        # Present but not a string: dropped, counted by type.
+        _note_refused_pair(asset_id, "originator_nation", nation)
+    elif not nation:
+        # No nation. An unlabelled row (empty or null release) is normal and
+        # silent; a non-empty release with no nation is a lone release.
+        release = pair.get("releasable_to")
+        if not _is_empty_release(release):
+            _note_refused_pair(
+                asset_id, "releasable_to (with no originator_nation)", release)
+    else:
         release = pair.get("releasable_to")
         if release is None:
             release = []
@@ -390,7 +412,7 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
             state.originator_nation = nation
             state.releasable_to = list(release)
         else:
-            _note_refused_pair(asset_id, release)
+            _note_refused_pair(asset_id, "releasable_to", release)
     assets_latest[asset_id] = state
 
 
