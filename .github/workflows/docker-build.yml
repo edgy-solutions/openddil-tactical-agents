@@ -111,6 +111,14 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
+      - name: Check SBOM for faust-edge is valid CycloneDX
+        run: |
+          f=sbom-faust-edge.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
+
       - name: Upload SBOM for faust-edge
         uses: actions/upload-artifact@v4
         with:
@@ -197,6 +205,14 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
+      - name: Check SBOM for edge-faust-detector is valid CycloneDX
+        run: |
+          f=sbom-edge-faust-detector.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
+
       - name: Upload SBOM for edge-faust-detector
         uses: actions/upload-artifact@v4
         with:
@@ -280,6 +296,14 @@ jobs:
           output-file: sbom-edge-restate-detector.cdx.json
           upload-artifact: false
           upload-release-assets: false
+
+      - name: Check SBOM for edge-restate-detector is valid CycloneDX
+        run: |
+          f=sbom-edge-restate-detector.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
 
       - name: Upload SBOM for edge-restate-detector
         uses: actions/upload-artifact@v4
@@ -365,6 +389,14 @@ jobs:
           output-file: sbom-hub-restate-projector.cdx.json
           upload-artifact: false
           upload-release-assets: false
+
+      - name: Check SBOM for hub-restate-projector is valid CycloneDX
+        run: |
+          f=sbom-hub-restate-projector.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
 
       - name: Upload SBOM for hub-restate-projector
         uses: actions/upload-artifact@v4
@@ -454,6 +486,14 @@ jobs:
           output-file: sbom-faust-regional.cdx.json
           upload-artifact: false
           upload-release-assets: false
+
+      - name: Check SBOM for faust-regional is valid CycloneDX
+        run: |
+          f=sbom-faust-regional.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
 
       - name: Upload SBOM for faust-regional
         uses: actions/upload-artifact@v4
