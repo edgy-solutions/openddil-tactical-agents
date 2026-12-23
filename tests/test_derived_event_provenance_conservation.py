@@ -18,6 +18,8 @@ carried here; nothing below says anything about the empty-input case.
 """
 from __future__ import annotations
 
+import zlib
+
 import pytest
 from google.protobuf.descriptor import FieldDescriptor as FD
 from openddil.telemetry.v1 import telemetry_pb2 as pb
@@ -25,18 +27,34 @@ from openddil.telemetry.v1 import telemetry_pb2 as pb
 from algorithm_runtime import outputs
 from algorithm_runtime.declaration import OutputDecl
 
-OUT = OutputDecl(kind="sustainment", topic="t", direction="out", producer_id="p")
+OUT = OutputDecl(kind="sustainment", topic="t", direction="out", producer_id="p",
+                 source_protocol="derived-test")
 ARGS = dict(unit="u", version="1", config_hash="h", tier="edge-test")
 
-# Fields the hop writes for itself; asserted in test_owned_fields_are_written.
-OWNED = {
-    "producer_id",      # the unit's declared producer, not the source's
-    "source_protocol",  # the output declaration's protocol
-    "source_sequence",  # a unit is not a sequenced source: always 0
-    "ingest_time",      # when the derivation ran
-    "classification",   # the hop sets "U"
-    "producer_stamp",   # which unit/version/config/tier made the value
+# Fields the hop writes for itself, each with what it writes. A name is owned
+# only by having an entry here, and test_owned_field_is_the_hops_own also
+# requires the output to differ from the filled source, so a field the hop
+# merely carries (or drops) cannot be moved in here to hide a drop.
+OWNED_CHECKS = {
+    # the unit's declared producer, not the source's
+    "producer_id": lambda p: p.producer_id == OUT.producer_id,
+    # the output declaration's protocol
+    "source_protocol": lambda p: p.source_protocol == OUT.source_protocol,
+    # a unit is not a sequenced source: always 0
+    "source_sequence": lambda p: p.source_sequence == 0,
+    # when the derivation ran
+    "ingest_time": lambda p: p.HasField("ingest_time"),
+    # the hop sets "U"
+    "classification": lambda p: p.classification == "U",
+    # which unit/version/config/tier made the value
+    "producer_stamp": lambda p: (
+        p.producer_stamp.unit, p.producer_stamp.version,
+        p.producer_stamp.config_hash, p.producer_stamp.tier) == (
+        ARGS["unit"], ARGS["version"], ARGS["config_hash"], ARGS["tier"]),
 }
+OWNED = set(OWNED_CHECKS)
+# Owned fields the hop leaves at the default on purpose (the code says why).
+RESET_ON_PURPOSE = {"source_sequence"}
 
 # Fields the hop drops today and does not own (found by running this file).
 KNOWN_DROPPED = {
@@ -60,7 +78,9 @@ def _scalar(f, i):
     if t == FD.TYPE_STRING:
         return f"{f.name}-value-{i}"
     if t in _INTS:
-        return 7 + i
+        # a number of its own per field, so one field read from another's
+        # place does not compare equal
+        return 1 + zlib.crc32(f.full_name.encode()) % 100_000 + i
     if t == FD.TYPE_BOOL:
         return True
     if t in _FLOATS:
@@ -152,6 +172,7 @@ def test_filler_refuses_an_unknown_field_type():
 
 def test_owned_and_dropped_sets_are_disjoint_and_real():
     assert not (OWNED & KNOWN_DROPPED)
+    assert RESET_ON_PURPOSE <= OWNED
     assert sorted((OWNED | KNOWN_DROPPED) - set(NAMES)) == []
 
 
@@ -164,17 +185,21 @@ def test_provenance_field_is_conserved(name, src, out):
         f"the hop does not carry provenance.{name}")
 
 
-def test_owned_fields_are_written(src, out):
-    p, s = out.provenance, src.provenance
-    assert p.producer_id == OUT.producer_id
-    assert p.source_protocol == OUT.source_protocol
-    assert p.source_sequence == 0
-    assert p.classification == "U"
-    assert p.HasField("ingest_time") and p.ingest_time != s.ingest_time
-    assert p.producer_stamp != s.producer_stamp
-    assert (p.producer_stamp.unit, p.producer_stamp.version,
-            p.producer_stamp.config_hash, p.producer_stamp.tier) == (
-        ARGS["unit"], ARGS["version"], ARGS["config_hash"], ARGS["tier"])
+@pytest.mark.parametrize("name", sorted(OWNED_CHECKS))
+def test_owned_field_is_the_hops_own(name, src, out):
+    f = pb.Provenance.DESCRIPTOR.fields_by_name[name]
+    assert OWNED_CHECKS[name](out.provenance), (
+        f"the hop does not write provenance.{name} as stated")
+    # Every source field is filled with a value the hop would not write
+    # itself, so an "owned" field that leaves the hop equal to the source is
+    # carried, not owned.
+    assert _value(out.provenance, f) != _value(src.provenance, f), (
+        f"provenance.{name} equals the source: carried, not owned")
+    # Owned and left unset is allowed for the one field the hop resets on
+    # purpose; any other unset field is a drop, and belongs in KNOWN_DROPPED.
+    if name not in RESET_ON_PURPOSE:
+        assert _is_set(out.provenance, f), (
+            f"provenance.{name} is unset: dropped, not owned")
 
 
 def test_known_gap_derived_event_drops_unowned_provenance(src, out):
