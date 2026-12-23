@@ -298,3 +298,57 @@ def test_a_list_of_strings_is_logged_as_a_plain_list(caplog):
     assert len(msgs) == 2
     for m in msgs:
         assert " is list (" in m and "non-string" not in m and "ZZZ" not in m
+
+
+# --- the first record ever seen for an asset, and a run of refusals -------------------------
+
+@pytest.mark.parametrize("fields", [
+    {"originator_nation": "GBR", "releasable_to": "USA"},
+    {"originator_nation": "GBR", "releasable_to": ["USA", 5]},
+    {"originator_nation": 424242, "releasable_to": ["USA"]},
+    {"releasable_to": ["USA"]},
+    {"provenance": {"originator_nation": "GBR", "releasable_to": {"USA": 1}}},
+])
+def test_first_ever_record_with_a_bad_pair_stores_an_unlabelled_row(fields, caplog):
+    # No earlier pair to keep: the row is still written (status, lifecycle,
+    # time), its pair stays at the unlabelled default, and the drop counts.
+    table = _FakeTable()
+    before = agg.refused_nation_pairs()
+    with caplog.at_level("WARNING", logger=LOGGER):
+        st = _apply(table, **fields)
+    assert "a1" in table
+    assert (st.originator_nation, st.releasable_to) == ("", [])
+    assert (st.cm_overall_status, st.cm_lifecycle) == (2, 3)
+    assert st.last_updated_ns > 0
+    assert agg.refused_nation_pairs() == before + 1
+    assert len(_warnings(caplog)) == 1
+
+
+def test_two_refusals_then_a_good_pair(caplog):
+    # Each refusal leaves the earlier pair and counts once; the good pair
+    # that follows is applied whole and is neither counted nor logged.
+    table = _table()
+    before = agg.refused_nation_pairs()
+    with caplog.at_level("WARNING", logger=LOGGER):
+        st = _apply(table, originator_nation="GBR", releasable_to="DEU")
+        assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+        assert agg.refused_nation_pairs() == before + 1
+        st = _apply(table, originator_nation=["GBR"], releasable_to=["DEU"])
+        assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+        assert agg.refused_nation_pairs() == before + 2
+        st = _apply(table, originator_nation="GBR", releasable_to=["DEU", "ITA"])
+    assert (st.originator_nation, st.releasable_to) == ("GBR", ["DEU", "ITA"])
+    assert agg.refused_nation_pairs() == before + 2
+    msgs = _warnings(caplog)
+    assert len(msgs) == 2
+    assert f"(refused so far: {before + 1})" in msgs[0]
+    assert f"(refused so far: {before + 2})" in msgs[1]
+
+
+def test_first_ever_bad_pair_then_a_good_pair_labels_the_row():
+    table = _FakeTable()
+    before = agg.refused_nation_pairs()
+    _apply(table, originator_nation="GBR", releasable_to=7)
+    st = _apply(table, originator_nation="GBR", releasable_to=[])
+    assert (st.originator_nation, st.releasable_to) == ("GBR", [])
+    assert agg.refused_nation_pairs() == before + 1
