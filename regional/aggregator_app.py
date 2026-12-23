@@ -664,7 +664,9 @@ _ROWS_NOT_SENT: dict = {}
 #     fails later it is counted above as well; if it arrives later the count
 #     here is not taken back.
 #   - delivery_cancelled: the pending delivery was cancelled before any sweep
-#     counted it; a row a sweep already counted is not counted again.
+#     counted it; a row a sweep already counted is not counted again. A
+#     cancel whose callback has not run when the next sweep starts is
+#     counted by that sweep, under this word.
 # Retirement rows are watched too, with 0 entries.
 _ROWS_DELIVERY_UNKNOWN: dict = {}
 # (region_id, stream, cls) -> (pending delivery, size, entries), held only
@@ -685,12 +687,21 @@ def _row_delivery_unknown(region_id: str, stream: str, cls: str, size: int,
 
 def _count_unreported_rows() -> None:
     """Called when a sweep starts: every row of an earlier sweep whose
-    delivery has not reported yet is counted as unknown, once."""
+    delivery has not reported yet is counted as unknown, once.
+
+    A row still in the table whose delivery is already done has a callback
+    that has not run yet. A failure is counted by that callback whenever it
+    runs. A cancel is counted by it only while the row is in the table, and
+    this function is about to take the row out, so the cancel is counted
+    here."""
     for slot in sorted(_ROW_PENDING):
         pending, size, entries = _ROW_PENDING.pop(slot)
         if not pending.done():
             _row_delivery_unknown(slot[0], slot[1], slot[2], size, entries,
                                   "delivery_not_reported_by_next_sweep")
+        elif pending.cancelled():
+            _row_delivery_unknown(slot[0], slot[1], slot[2], size, entries,
+                                  "delivery_cancelled")
 
 
 def _row_not_sent(region_id: str, stream: str, cls: str, size: int,

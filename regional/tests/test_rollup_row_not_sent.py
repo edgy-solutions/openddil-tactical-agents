@@ -460,6 +460,38 @@ def test_a_row_counted_at_the_next_sweep_is_not_counted_again_when_cancelled(cap
     assert len(_unknown_lines(caplog)) == 1
 
 
+def test_a_cancel_whose_callback_has_not_run_when_the_sweep_counts_is_counted_once(caplog):
+    r = _all_answering(factors=_HeldTopic())
+    r.assets["a"] = _asset("ATL", factors=["f1"])
+    r.sweep()
+    fut = r.factors.futs[0]
+    why = ("factors", "delivery_cancelled")
+    with caplog.at_level(logging.WARNING):
+        # cancel() queues the callback; the loop is not running, so the
+        # count of the next sweep runs before it.
+        fut.cancel()
+        agg._count_unreported_rows()
+        assert agg._ROWS_DELIVERY_UNKNOWN == {why: 1}
+        _settle(fut, lambda: None)
+    assert agg._ROWS_DELIVERY_UNKNOWN == {why: 1}
+    assert agg._ROWS_NOT_SENT == {}
+    assert len(_unknown_lines(caplog)) == 1
+
+
+def test_a_failure_whose_callback_has_not_run_when_the_sweep_counts_is_counted_as_not_sent(caplog):
+    r = _all_answering(factors=_HeldTopic())
+    r.assets["a"] = _asset("ATL", factors=["f1"])
+    r.sweep()
+    fut = r.factors.futs[0]
+    with caplog.at_level(logging.WARNING):
+        fut.set_exception(KafkaConnectionError("away"))
+        agg._count_unreported_rows()
+        assert agg._ROWS_DELIVERY_UNKNOWN == {}
+        _settle(fut, lambda: None)
+    assert agg._ROWS_DELIVERY_UNKNOWN == {}
+    assert agg._ROWS_NOT_SENT == {("factors", "KafkaConnectionError"): 1}
+
+
 def test_a_row_counted_at_the_next_sweep_that_arrives_later_stays_counted(caplog):
     r = _all_answering(factors=_HeldTopic())
     r.assets["a"] = _asset("ATL", factors=["f1"])

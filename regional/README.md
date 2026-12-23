@@ -132,7 +132,7 @@ with the same fields and no content, because the row may have arrived:
 |---|---|
 | `delivery_not_reported_by_next_sweep` | the delivery had neither succeeded nor failed when the next sweep started |
 | `no_delivery_report` | the send returned nothing a later failure could be seen on |
-| `delivery_cancelled` | the pending delivery was cancelled |
+| `delivery_cancelled` | the pending delivery was cancelled before a sweep had counted the row |
 
 The client can hold a row for as long as Faust's
 `producer_request_timeout` (20 minutes unless set) before it fails it, so
@@ -140,7 +140,8 @@ the first reason is the early sign of a broker that does not answer: one
 line per row per sweep. A row counted this way that fails later is
 counted as not sent as well; one that arrives later stays counted. A row is
 never counted as unknown twice: a row a sweep already counted is not counted
-again if its delivery is cancelled afterwards.
+again if its delivery is cancelled afterwards. A delivery cancelled just
+before a sweep starts is counted by that sweep as cancelled, also once.
 
 The unknown count is therefore an upper bound on rows lost: a row that
 arrives later stays counted, and a row counted as unknown that fails later
