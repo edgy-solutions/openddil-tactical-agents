@@ -69,7 +69,7 @@ follow-up #11 in `openddil-demo/tests/hero_scenario_v3/README.md`.
 | `REGIONAL_HQ_BROKERS` | no | `redpanda-hq:19092` | hq broker for fan-in + outputs |
 | `REGIONAL_FAN_IN_TOPIC` | no | derived from `OPENDDIL_REGION_ID` | per-region; do NOT share across regions |
 | `REGIONAL_HEARTBEAT_INTERVAL_S` | no | `30` | aggregator emit cadence |
-| `REGIONAL_TOP_FACTORS_N` | no | `10` | top-N selection for `region-top-factors` |
+| `REGIONAL_TOP_FACTORS_N` | no | `10` | top-N selection for `region-top-factors` in nation mode; a label class row carries every factor's count |
 
 ## Topic configuration (set in the redpanda-init bootstrap, NOT here)
 

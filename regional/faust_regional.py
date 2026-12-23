@@ -36,7 +36,7 @@ Env config:
   REGIONAL_HQ_BROKERS           — default "redpanda-hq:19092"
   REGIONAL_FAN_IN_TOPIC         — default "region-<region_id>-fan-in"
   REGIONAL_HEARTBEAT_INTERVAL_S — default "30"
-  REGIONAL_TOP_FACTORS_N        — default "10"
+  REGIONAL_TOP_FACTORS_N        — default "10" (nation mode; a label class row is not cut)
   REGIONAL_ASSET_REGISTRY_TOPIC — default "asset-registry-events"
                                   ADR-0028: HQ topic the HQ source App
                                   subscribes to so it can fill in the

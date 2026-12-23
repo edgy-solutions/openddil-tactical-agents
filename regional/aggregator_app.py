@@ -697,12 +697,18 @@ async def _emit_class(
             entry["count"] += 1
             br = entry["severity_breakdown"]
             br[sev_name] = br.get(sev_name, 0) + 1
-    # sort by count desc, take top-N
+    # Sort by count, descending. A label class row carries every factor's
+    # count (ADR-0055 §3a): a reader admitted to several classes adds the rows
+    # and ranks afterwards, and a cut per class would drop a factor that leads
+    # the region while ranking below N in each class. The list is bounded by
+    # the factor catalogue. Nation mode keeps its top-N cut.
     sorted_factors = sorted(
         factor_counts.items(),
         key=lambda kv: kv[1]["count"],
         reverse=True,
-    )[:_TOP_FACTORS_N]
+    )
+    if label_body is None:
+        sorted_factors = sorted_factors[:_TOP_FACTORS_N]
     if sorted_factors:
         tf_msg = tf_pb.RegionTopFactors(region_id=region_id)
         for factor_id, entry in sorted_factors:

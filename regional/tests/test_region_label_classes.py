@@ -337,3 +337,60 @@ def test_env_policy_loading(tmp_path):
     with pytest.raises(agg.LabelPolicyError) as e:
         agg.load_label_policy_from_env({"OPENDDIL_LABEL_POLICY_FILE": str(tmp_path / "no")})
     assert "file_unreadable" in str(e.value)
+
+
+# --- top factors: a label class row carries every factor's count --------------------------------
+
+def _factor_rows(rig):
+    out = {}
+    for k, v in rig.factors.sent:
+        m = tf_pb.RegionTopFactors()
+        m.ParseFromString(v)
+        out[k] = {f.factor_id: f.count for f in m.factors}
+    return out
+
+
+def test_label_class_row_is_not_cut_to_top_n():
+    """Twelve factors in one class, with N at its default of 10: all twelve are in the row."""
+    assert agg._TOP_FACTORS_N == 10
+    agg._LABEL_POLICY = _policy(POLICY_A)
+    r = _Rig()
+    r.assets["a1"] = _labelled()
+    r.assets["a1"].logistics_factors = [(f"F{i:02d}", "HIGH") for i in range(12)]
+    r.sweep()
+    (row,) = _factor_rows(r).values()
+    assert row == {f"F{i:02d}": 1 for i in range(12)}
+
+
+def test_factor_below_n_in_every_class_leads_when_rows_are_added():
+    """X ranks 11th in each of two classes and first in the region. Adding the two rows must show it."""
+    agg._LABEL_POLICY = _policy(POLICY_A)
+    r = _Rig()
+    for cls, dims in (("p", _dims()), ("q", _dims(holder=["H1"]))):
+        # Ten factors of this class alone, each on three assets; X on two assets.
+        for n in range(3):
+            st = _labelled(dims=dims)
+            st.logistics_factors = [(f"{cls}{i}", "HIGH") for i in range(10)]
+            if n < 2:
+                st.logistics_factors.append(("X", "HIGH"))
+            r.assets[f"{cls}-{n}"] = st
+    r.sweep()
+    rows = _factor_rows(r)
+    assert len(rows) == 2
+    added = {}
+    for row in rows.values():
+        for factor, count in row.items():
+            added[factor] = added.get(factor, 0) + count
+    assert added["X"] == 4
+    assert max(added.values()) == 4 and [f for f, c in added.items() if c == 4] == ["X"]
+
+
+def test_nation_mode_keeps_its_top_n_cut():
+    r = _Rig()
+    st = agg.AssetState(originator_nation="ATL", releasable_to=["ATL"])
+    st.logistics_factors = [(f"F{i:02d}", "HIGH") for i in range(12)]
+    r.assets["a1"] = st
+    r.sweep()
+    (row,) = _factor_rows(r).values()
+    assert len(row) == 10
+
