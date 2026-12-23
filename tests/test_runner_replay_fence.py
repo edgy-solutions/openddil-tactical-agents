@@ -133,3 +133,42 @@ def test_thermal_replayed_from_a_restored_table_equals_one_straight_pass():
         restored.feed(*rec)
     names = ("last_temp_k", "temp_ewma_k")
     assert restored.values("t", *names) == straight.values("t", *names)
+
+
+def test_an_offset_on_one_partition_does_not_fence_another_partition():
+    unit, decl = make_wear()
+    cls = runner.make_record_class(decl)
+    wiring = runner.Wiring(unit, decl, lambda _a: None, {})
+    raw = wear_event("a", [6_371_000.0, 0.0, 0.0], 1.0)
+    state, _ = wiring.process(raw, 0, None, position=(0, 100))
+    assert state is not None
+    rec = cls(**state)
+    names = [f.name for f in decl.state_fields if f.persistence != "memory"] + list(runner.FENCE_FIELDS)
+    stored = {n: getattr(rec, n) for n in names}
+    # Offset 7 on partition 1 is below the stored 100 but is not on partition 0.
+    other, _ = wiring.process(raw, 0, stored, position=(1, 7))
+    assert other is not None
+    assert (other[runner.FENCE_FIELDS[0]], other[runner.FENCE_FIELDS[1]]) == (1, 7)
+    assert wiring.counters.get("replayed_record_skipped", 0) == 0
+    # The same partition and a lower offset is fenced.
+    assert wiring.process(raw, 0, stored, position=(0, 100)) == (None, [])
+    assert wiring.counters["replayed_record_skipped"] == 1
+
+
+def test_old_code_reading_a_new_changelog_value():
+    """The build before the fence has a record class without the two fields.
+    Result pinned here: faust's Record takes the two unknown keys without
+    error, so a rollback reads a new value and drops the fence on its next write."""
+    _unit, decl = make_wear()
+    new_cls = runner.make_record_class(decl)
+    value = new_cls(cumulative_distance_m=12.5, runner_input_partition=3, runner_input_offset=9).dumps()
+    saved = runner.FENCE_FIELDS
+    try:
+        runner.FENCE_FIELDS = ()
+        old_cls = runner.make_record_class(decl)
+    finally:
+        runner.FENCE_FIELDS = saved
+    assert "runner_input_offset" not in [f for f in old_cls._options.fields]
+    old = old_cls.loads(value, serializer="json")
+    assert old.cumulative_distance_m == 12.5
+    assert b"runner_input_offset" not in old.dumps()

@@ -287,3 +287,95 @@ def test_the_limit_refusals_are_raised_before_any_agent_is_wired(env):
     with refuse("ALGORITHMS_MEMORY_LIMIT_MI"):
         runner.register(app)
     assert len(app.agents) == 0 and not app.tables
+
+
+# --- the agent loop's wiring of the input position --------------------------------------
+class FakeTable(dict):
+    """The Table as the agent uses it: a missing key reads as the default record,
+    as faust's does; writes stay in the dict (no changelog, no broker)."""
+
+    def __init__(self, name, default=None, partitions=None):
+        super().__init__()
+        self.default = default
+
+    def __missing__(self, key):
+        return self.default()
+
+
+def run_agent(env, monkeypatch, items):
+    """Register wear on an unconnected app and push (message, raw) pairs through
+    the real agent function. `message` is what the broker handed over (a
+    namespace with partition and offset), or None for no current event."""
+    app = new_app()
+    tables = []
+
+    def table(*args, **kw):
+        tables.append(FakeTable(*args, **kw))
+        return tables[-1]
+
+    monkeypatch.setattr(app, "Table", table)
+    sent = []
+
+    async def send(self, key=None, value=None, **kw):
+        sent.append((key, value))
+
+    monkeypatch.setattr(faust.topics.Topic, "send", send)
+    current = {}
+    monkeypatch.setattr(faust, "current_event", lambda: current.get("event"))
+    rt = runner.register(app)
+    agent = next(iter(app.agents.values()))
+
+    async def stream():
+        for message, raw in items:
+            current["event"] = None if message is None else types.SimpleNamespace(message=message)
+            yield raw
+
+    import asyncio
+    asyncio.run(agent.fun(stream()))
+    return rt.wirings["wear"], tables[0], sent
+
+
+def message(partition, offset):
+    return types.SimpleNamespace(partition=partition, offset=offset, timestamp=1700000000.0)
+
+
+def test_agent_passes_the_message_partition_and_offset_to_the_fence(env, monkeypatch):
+    from test_runner_replay_fence import wear_event
+    raw = wear_event("a", [6_371_000.0, 0.0, 0.0], 1.0)
+    wiring, table, _sent = run_agent(env, monkeypatch, [(message(3, 5), raw)])
+    rec = table["a"]
+    assert (rec.runner_input_partition, rec.runner_input_offset) == (3, 5)
+    assert wiring.counters.get("replayed_record_skipped", 0) == 0
+
+
+def test_agent_skips_a_redelivered_offset_and_counts_it(env, monkeypatch):
+    from test_runner_replay_fence import wear_event
+    first = wear_event("a", [6_371_000.0, 0.0, 0.0], 1.0)
+    second = wear_event("a", [6_371_900.0, 0.0, 0.0], 1.0)
+    wiring, table, _sent = run_agent(
+        env, monkeypatch, [(message(3, 5), first), (message(3, 6), second), (message(3, 6), second),
+                           (message(3, 5), first)])
+    assert table["a"].runner_input_offset == 6
+    assert wiring.counters["replayed_record_skipped"] == 2
+    assert 800.0 < table["a"].cumulative_distance_m < 1000.0      # the second record folded once
+
+
+def test_agent_with_no_current_event_processes_unfenced_and_stores_no_position(env, monkeypatch):
+    # msg is None: no partition or offset to fence on, so every record folds.
+    from test_runner_replay_fence import wear_event
+    first = wear_event("a", [6_371_000.0, 0.0, 0.0], 1.0)
+    second = wear_event("a", [6_371_900.0, 0.0, 0.0], 1.0)
+    wiring, table, _sent = run_agent(env, monkeypatch, [(None, first), (None, second), (None, second)])
+    rec = table["a"]
+    assert (rec.runner_input_partition, rec.runner_input_offset) == (None, None)
+    assert wiring.counters.get("replayed_record_skipped", 0) == 0
+    assert rec.cumulative_distance_m > 0.0
+
+
+def test_agent_does_not_let_an_offset_on_one_partition_fence_another(env, monkeypatch):
+    from test_runner_replay_fence import wear_event
+    first = wear_event("a", [6_371_000.0, 0.0, 0.0], 1.0)
+    second = wear_event("a", [6_371_900.0, 0.0, 0.0], 1.0)
+    wiring, table, _sent = run_agent(env, monkeypatch, [(message(0, 50), first), (message(1, 7), second)])
+    assert wiring.counters.get("replayed_record_skipped", 0) == 0
+    assert (table["a"].runner_input_partition, table["a"].runner_input_offset) == (1, 7)
