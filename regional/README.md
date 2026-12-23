@@ -282,7 +282,9 @@ id, no label, no other fact about the contributors left out.
   gets one error line with how many names were refused, their total count
   and the length of each, never the name. A count that is not a positive
   whole number is left out, and the log gets one error line with the number
-  of counts left out and nothing else about them.
+  of counts left out, the number left out so far in this process, and
+  nothing else about them (`... %d withheld counts left out of the tally
+  (not a positive whole number); %d so far`).
 - **Sending.** A tally goes through the same send as a class row. A tally the
   producer refuses, a delivery that fails and a delivery nobody reports are
   counted and logged as for a class row, under stream `tally` with the rollup
@@ -297,15 +299,24 @@ id, no label, no other fact about the contributors left out.
   the table of assets is empty (an empty map and a total of 0). A process
   that has never sent a tally sends nothing on an empty table. After a
   restart with an empty table the process has no memory of an earlier tally,
-  so the earlier tally stays on the topic.
-- **Who reads it.** The topic is for the rollup's owner only. Until a
-  gateway route for it exists, any client that can read the root broker's
-  topics can read it.
+  so the earlier tally stays on the topic. A reader sees such a stale tally
+  by its time: `observed_at` is the time of the sweep that counted, and it
+  stays at the last sweep before the restart while newer class rows, or
+  nothing, arrive. A start does not send a zero by itself because on an empty
+  table a zero is true only if the region is really empty, and a process
+  cannot tell an empty region from a table that is not restored yet.
+- **Who reads it.** The tally is for the rollup's owner only. The gateway
+  keeps that rule, for readers that come through the gateway. The broker
+  itself keeps no read rule for the topic (the chart sets none), so a client
+  that can read the root broker's topics directly can read it, with a
+  gateway route or without one. Such a reader learns that withheld
+  contributors exist, how many, and under which reason word; it learns no
+  asset id, no label text and no dimension value.
 - **A region that stops.** A region whose aggregator stops leaves its last
   tally on the topic. Nothing retires a tally.
-- **What the tally does not carry.** The wear drop count and the two send
-  counts (rows not sent, deliveries unknown) are in the log and in the
-  process only.
+- **What the tally does not carry.** The wear drop count, the two send
+  counts (rows not sent, deliveries unknown) and the running count of counts
+  left out of a tally are in the log and in the process only.
 - **The message must exist.** Label mode refuses to start when the contracts
   package has no `region_withheld_tally_pb2` module. Nation mode starts with
   such a package.

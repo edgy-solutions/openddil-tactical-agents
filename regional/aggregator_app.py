@@ -853,6 +853,9 @@ _TALLY_OUTPUT_ORDER = ("fleet", "factors", "wear")
 # The (region_id, output) pairs this process has handed a tally to the send
 # for. In process memory only; never cleared.
 _TALLY_SENT: set = set()
+# Counts left out of a tally since the process started. In the log and in the
+# process only; no reader.
+_TALLY_COUNTS_LEFT_OUT: dict = {"counts": 0}
 # A reason name in the tally: a fixed lower-case word, never built from data.
 _REASON_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _REASON_REFUSED = "reason_name_refused"
@@ -863,8 +866,8 @@ def _tally_reasons(withheld: dict) -> dict:
     is left out. A reason that is a plain name keeps it; the count of any
     other reason is added under reason_name_refused. The log line for refused
     names holds counts and lengths, never a name: it may hold record text.
-    One more error line says how many counts were left out, when any were;
-    it holds that number only."""
+    One more error line says how many counts were left out, when any were,
+    and how many so far in this process; it holds those numbers only."""
     out: dict = {}
     refused = 0
     refused_total = 0
@@ -887,8 +890,10 @@ def _tally_reasons(withheld: dict) -> dict:
                   "a string): %s", refused, _REASON_REFUSED, refused_total,
                   lengths)
     if left_out:
+        _TALLY_COUNTS_LEFT_OUT["counts"] += left_out
         log.error("aggregator: %d withheld counts left out of the tally "
-                  "(not a positive whole number)", left_out)
+                  "(not a positive whole number); %d so far", left_out,
+                  _TALLY_COUNTS_LEFT_OUT["counts"])
     return out
 
 

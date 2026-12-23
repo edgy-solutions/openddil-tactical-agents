@@ -565,3 +565,42 @@ def test_counts_that_are_not_positive_whole_numbers_are_left_out_and_logged(capl
     with caplog.at_level(logging.ERROR, logger="faust_regional.aggregator"):
         agg._tally_reasons({"good_reason": 2})
     assert not caplog.records
+
+
+def test_the_left_out_count_keeps_running_across_sweeps(caplog):
+    agg._TALLY_COUNTS_LEFT_OUT["counts"] = 0
+    with caplog.at_level(logging.ERROR, logger="faust_regional.aggregator"):
+        agg._tally_reasons({"a_reason": 0, "b_reason": -1})
+        agg._tally_reasons({"c_reason": "3"})
+    msgs = [rec.getMessage() for rec in caplog.records]
+    assert len(msgs) == 2
+    assert "2 withheld counts left out" in msgs[0] and "2 so far" in msgs[0]
+    assert "1 withheld counts left out" in msgs[1] and "3 so far" in msgs[1]
+    assert agg._TALLY_COUNTS_LEFT_OUT == {"counts": 3}
+
+
+def test_after_a_restart_with_an_empty_table_no_tally_is_sent_and_the_old_one_stays():
+    r = _Rig()
+    r.assets["a"] = fill_slots(
+        _asset(logistics_severity=1, logistics_factors=[("F1", "HIGH")],
+               sustainment_wear={"engine": {"unit": "h", "rul": 5.0}}),
+        only=["logistics", "sustainment"])
+    r.sweep()
+    assert r.tallies()[KEYS[0]].withheld_total == 1
+    # The restart: no memory of a tally sent, and the table not restored.
+    agg._TALLY_SENT.clear()
+    r.assets.clear()
+    r.sweep()
+    assert not r.tally.sent
+    assert not (r.fleet.sent or r.factors.sent or r.wear.sent)
+
+
+def test_a_rollup_never_tallied_gets_no_zero_when_another_one_was():
+    r = _Rig()
+    agg._TALLY_SENT.add((REGION, "fleet"))
+    r.sweep()
+    assert [k for k, _ in r.tally.sent] == [KEYS[0]]
+    m = r.tallies()[KEYS[0]]
+    assert dict(m.withheld_by_reason) == {}
+    assert m.withheld_total == 0
+    assert m.rollup == tally_pb.RegionRollup.Value("REGION_ROLLUP_FLEET_SUMMARY")
