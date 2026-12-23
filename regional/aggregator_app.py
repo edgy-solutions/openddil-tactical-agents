@@ -752,16 +752,20 @@ def _count_unreported_rows() -> None:
 
 
 # Stored wear dropped because a sustainment record arrived under a different
-# label slot: records dropped, and components in them, since start.
+# label slot: records dropped, and components in them, since start. The one
+# reason is the fixed word below; the log line carries it, with counts and
+# never an asset id or label text.
 _WEAR_DROPPED: dict = {"records": 0, "components": 0}
+_WEAR_DROP_REASON = "sustainment_label_changed"
 
 
 def _wear_dropped(components: int) -> None:
     _WEAR_DROPPED["records"] += 1
     _WEAR_DROPPED["components"] += components
-    log.info("aggregator: wear state dropped at a sustainment label change "
-             "(%d components; %d drops so far)", components,
+    log.info("aggregator: wear state dropped (%s): %d components; "
+             "%d drops so far", _WEAR_DROP_REASON, components,
              _WEAR_DROPPED["records"])
+
 
 # The earlier_entry_ tally last logged for each (region_id, output).
 _EARLIER_ENTRY_LOGGED: dict = {}

@@ -283,3 +283,19 @@ def test_high_water_failure_withholds_the_asset_from_fleet(monkeypatch):
     assert classes == {} and tally == {"high_water_failed": 1}
     r.sweep()
     assert not r.fleet.sent
+
+
+def test_a_drop_is_logged_under_its_fixed_word_and_nothing_of_the_asset(caplog):
+    _reset()
+    agg._LABEL_POLICY = _policy(POLICY_A)
+    r = _Rig()
+    _sustainment(r.assets, "a1", {"c1": (5.0, "h")}, _prov(_dims(), "lk2:one"))
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        _sustainment(r.assets, "a1", {"c2": (6.0, "h")},
+                     _prov(_dims(release=["BDR"]), "lk2:two"))
+    # The whole line: the fixed word and two counts, so no asset id, no
+    # component name and no label text can be in it.
+    assert _lines(caplog, "wear state dropped") == [
+        "aggregator: wear state dropped (sustainment_label_changed): "
+        "1 components; 1 drops so far"]
+    assert WORD.match(agg._WEAR_DROP_REASON)

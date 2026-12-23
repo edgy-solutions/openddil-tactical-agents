@@ -86,16 +86,22 @@ logged with the output and the reason, never with asset ids.
 Wear: the wear row holds only what arrived under the sustainment input's
 current label. When a sustainment record arrives under a different label or
 nation pair (or with none), the wear kept for that asset is dropped and
-counted, and the row is rebuilt from the records that follow. Each drop writes
-one line, `aggregator: wear state dropped at a sustainment label change`, with
-the number of components dropped and the drops so far, and no asset id.
+counted, and the wear row for that asset starts again from that record and
+the ones that follow. Wear that arrived under one label never goes out under
+another. Each drop writes one line, `aggregator: wear state dropped
+(sustainment_label_changed)`, with the number of components dropped and the
+drops since the process started, and no asset id. The count lives in the log
+line and in the process, like the count of rows not sent.
 
 An entry written before each input kept its own label is withheld from each
 output, in both modes, under `earlier_entry_<input>`, until that input sends
 again. Logistics and sustainment records are repeated, so those entries clear
 by themselves. A claim is sent when a status changes, so an asset with a
 terminal status can stay withheld from the fleet row until a new claim for it
-arrives, which may be never.
+arrives, which may be never. A maintenance status record is written when a
+maintenance event arrives for the asset, so an asset that had a maintenance
+status before the change stays withheld from the fleet row until its next
+maintenance event.
 
 The ordinary withheld line (`<output> withheld N (reasons)`) is written each
 sweep for each output that has something to report. The earlier-entry line
@@ -108,13 +114,16 @@ The reason words a withheld count can carry:
 - `input_unlabelled_<input>`: the input's latest record carried no usable
   label (label mode).
 - `earlier_entry_<input>`: the entry was written before per-input labels.
-- `no_input`: a fleet asset with no data from any input it reads.
+- `no_input`: a fleet asset with no data from any input it reads (label
+  mode; in nation mode such an asset is counted in the class released to
+  nobody).
 - `other_policy`: the label was declared under another policy.
 - `label_body_not_admissible`: the label body does not validate.
 - `high_water_failed`: the logistics and CM labels could not be combined.
 - `class_key_<reason>`: the class of labels got no key.
-- the label library's own words, for example `dimension_missing`, when it
-  refuses to combine the labels of one asset.
+- the label library's own words when a label cannot be placed in a class,
+  for example `dimension_missing` (two inputs whose labels have different
+  authors).
 
 ## A rollup row larger than the producer or the broker takes
 
