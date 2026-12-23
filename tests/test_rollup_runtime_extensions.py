@@ -361,3 +361,26 @@ def test_clock_is_restorable():
 
 def test_bytes_key_kinds_is_the_element_window_only():
     assert core.BYTES_KEY_KINDS == ("element_window",)
+
+
+# --- a malformed envelope label, through the caller --------------------------------------
+GOOD_LABEL = {"policy": "urn:oid:1.3.6.1.4.1.32473.1", "v": 2, "key": "lk2:" + "ab" * 32, "body": "e30="}
+
+
+@pytest.mark.skipif(not outputs._HAS_LABEL, reason="proto has no Provenance.label")
+@pytest.mark.parametrize("bad", ["a string", {"policy": "p", "key": ""}, {"key": "lk2:x", "body": "not base64@@"}])
+def test_a_malformed_envelope_label_refuses_that_window_only_and_state_still_advances(bad, caplog):
+    # The caller (core.process_one) catches the OutputError per output: the
+    # window for this record is not sent and is counted, the state change
+    # stands, and the next record with a good label sends.
+    w = wiring(payload())
+    state, sends = w.process(raw(label=bad), 0, None)
+    assert sends == []
+    assert state is not None and state["seen"] == 1
+    assert w.counters["output_refused"] == 1
+    assert "element window label is malformed" in caplog.text
+    assert "not base64@@" not in caplog.text
+    state2, sends2 = w.process(raw(label=GOOD_LABEL), 0, state)
+    assert state2["seen"] == 2 and len(sends2) == 1
+    assert sends2[0][2].provenance.label.key == GOOD_LABEL["key"]
+    assert w.counters["output_refused"] == 1
