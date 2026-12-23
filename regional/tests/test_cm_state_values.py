@@ -243,28 +243,49 @@ def test_an_envelope_with_an_empty_asset_id_and_another_payload_is_counted():
     assert _dropped() == cm_before
 
 
+def _counters():
+    return {"refused_nation_pairs": agg.refused_nation_pairs(),
+            "refused_cm_values": agg.refused_cm_values(),
+            "bad_cm_json": agg.bad_cm_json(),
+            "bad_cm_asset_ids": agg.bad_cm_asset_ids()}
+
+
 def test_the_counters_add_up_to_every_cm_record_dropped():
-    """One record of each kind of fault, and two faults in one record: the
-    sum moves by one per record."""
+    """One record of each kind of fault, and two faults in one record: each
+    record moves its own counter by one and no other, and the sum moves by
+    one per record."""
     all_before = _dropped()
     table = _table()
-    records = [
-        {"asset_id": "a1", "overall_status": "x"},
-        {"asset_id": "a1", "lifecycle": [1]},
-        {"asset_id": "a1", "originator_nation": 5},
-        {"asset_id": "a1", "provenance": "GBR"},
-        {"asset_id": 7},
-        {"asset_id": [SECRET], "overall_status": "x", "provenance": 5},
+    cases = [
+        ({"asset_id": "a1", "overall_status": "x"}, "refused_cm_values"),
+        ({"asset_id": "a1", "lifecycle": [1]}, "refused_cm_values"),
+        ({"asset_id": "a1", "originator_nation": 5}, "refused_nation_pairs"),
+        ({"asset_id": "a1", "provenance": "GBR"}, "refused_nation_pairs"),
+        ({"asset_id": 7}, "bad_cm_asset_ids"),
+        ({"asset_id": [SECRET], "overall_status": "x", "provenance": 5},
+         "bad_cm_asset_ids"),
+        ("{not json", "bad_cm_json"),
+        (_envelope("{}", asset_id=""), "bad_cm_asset_ids"),
     ]
-    for r in records:
-        _run(agg._apply_cm_state(r, table))
-    _dispatch(table, "{not json")
-    _run(agg._dispatch_envelope(_envelope("{}", asset_id=""), table))
+    for record, counter in cases:
+        before = _counters()
+        if isinstance(record, dict):
+            _run(agg._apply_cm_state(record, table))
+        elif isinstance(record, str):
+            _dispatch(table, record)
+        else:
+            _run(agg._dispatch_envelope(record, table))
+        after = _counters()
+        expected = dict(before, **{counter: before[counter] + 1})
+        assert after == expected, (record, counter)
     _unchanged(table["a1"])
-    assert _dropped() == all_before + len(records) + 2
+    assert _dropped() == all_before + len(cases)
 
 
 def test_the_asset_id_and_provenance_logs_carry_the_type_and_not_the_value(caplog):
+    ids = agg.bad_cm_asset_ids()
+    pairs = agg.refused_nation_pairs()
+    envs = agg.envelopes_without_asset_id()
     with caplog.at_level("WARNING", logger=LOGGER):
         _run(agg._apply_cm_state({"asset_id": [SECRET]}, _table()))
         _run(agg._apply_cm_state({"asset_id": None}, _table()))
@@ -273,12 +294,66 @@ def test_the_asset_id_and_provenance_logs_carry_the_type_and_not_the_value(caplo
         env.logistics_status.SetInParent()
         _run(agg._dispatch_envelope(env, _table()))
     lines = _warnings(caplog)
-    text = "\n".join(lines)
     assert len(lines) == 4
-    assert "the record's asset_id is list, not a non-empty string" in text
-    assert "the record's asset_id is missing or null" in text
-    assert "nation pair provenance (not an object) is str" in text
-    assert "dropped envelope with payload logistics_status" in text
-    assert "(refused so far: %d)" % agg.bad_cm_asset_ids() in text
-    assert "(dropped so far: %d)" % agg.envelopes_without_asset_id() in text
+    assert "the record's asset_id is list, not a non-empty string" in lines[0]
+    assert lines[0].endswith("(refused so far: %d)" % (ids + 1))
+    assert "the record's asset_id is missing or null" in lines[1]
+    assert lines[1].endswith("(refused so far: %d)" % (ids + 2))
+    assert "nation pair provenance (not an object) is str" in lines[2]
+    assert lines[2].endswith("(refused so far: %d)" % (pairs + 1))
+    assert "dropped envelope with payload logistics_status" in lines[3]
+    assert lines[3].endswith("(dropped so far: %d)" % (envs + 1))
+    text = "\n".join(lines)
     assert SECRET not in text and "ZQXJ" not in text
+
+
+REGION = "region-a"
+
+
+def _wire(asset_id="a1", region_id="", json_text='{"asset_id": "a1"}'):
+    env = _envelope(json_text, asset_id=asset_id)
+    env.region_id = region_id
+    return env.SerializeToString()
+
+
+def test_an_envelope_for_another_region_is_counted_logged_and_applies_nothing(caplog):
+    table = _table()
+    before = agg.envelopes_for_other_region()
+    cm_before = _counters()
+    with caplog.at_level("WARNING", logger=LOGGER):
+        _run(agg._handle_fan_in_record(
+            _wire(region_id="region-b", json_text='{"asset_id": "a1", "overall_status": 3}'),
+            REGION, table))
+    _unchanged(table["a1"])
+    assert agg.envelopes_for_other_region() == before + 1
+    assert _counters() == cm_before
+    lines = _warnings(caplog)
+    assert len(lines) == 1
+    assert "dropped envelope tagged region_id='region-b'" in lines[0]
+    assert lines[0].endswith("(dropped so far: %d)" % (before + 1))
+
+
+@pytest.mark.parametrize("tag", [REGION, ""])
+def test_an_envelope_for_this_region_or_untagged_is_dispatched(tag, monkeypatch):
+    seen = []
+
+    async def fake_dispatch(env, table):
+        seen.append((env.asset_id, env.region_id))
+
+    monkeypatch.setattr(agg, "_dispatch_envelope", fake_dispatch)
+    before = agg.envelopes_for_other_region()
+    _run(agg._handle_fan_in_record(_wire(region_id=tag), REGION, _table()))
+    assert seen == [("a1", tag)]
+    assert agg.envelopes_for_other_region() == before
+
+
+def test_empty_and_unparseable_fan_in_bytes_dispatch_nothing(monkeypatch):
+    seen = []
+
+    async def fake_dispatch(env, table):
+        seen.append(env)
+
+    monkeypatch.setattr(agg, "_dispatch_envelope", fake_dispatch)
+    _run(agg._handle_fan_in_record(b"", REGION, _table()))
+    _run(agg._handle_fan_in_record(b"\xff\xff\xff", REGION, _table()))
+    assert seen == []

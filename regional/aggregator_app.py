@@ -172,24 +172,7 @@ def make_aggregator_app(
         Apps + sidecar producer; asset-cm-state via the hq cm-state
         source App)."""
         async for raw in stream:
-            if not raw:
-                continue
-            env = inp_pb.RegionalAggregatorInput()
-            try:
-                env.ParseFromString(raw)
-            except Exception as exc:
-                log.warning("aggregator(%s): bad envelope bytes (len=%d): %s",
-                            region_id, len(raw), exc)
-                continue
-            # Defensive cross-check: an envelope tagged with a different
-            # region_id is a deployment-time-contract violation per
-            # ADR-0023. Log and drop rather than poisoning state.
-            if env.region_id and env.region_id != region_id:
-                log.warning("aggregator(%s): dropped envelope tagged "
-                            "region_id=%r (cross-region leakage?)",
-                            region_id, env.region_id)
-                continue
-            await _dispatch_envelope(env, assets_latest)
+            await _handle_fan_in_record(raw, region_id, assets_latest)
 
     # Faust refuses Table writes outside stream iteration, and a timer body
     # runs outside any stream. The timer therefore only sends a tick; the
@@ -220,6 +203,27 @@ def make_aggregator_app(
         await sweep_tick.send(value=b"\x01")
 
     return app
+
+
+async def _handle_fan_in_record(raw, region_id: str, assets_latest) -> None:
+    """One record from the fan-in topic: parse it, drop it if it is tagged
+    for another region, else dispatch it."""
+    if not raw:
+        return
+    env = inp_pb.RegionalAggregatorInput()
+    try:
+        env.ParseFromString(raw)
+    except Exception as exc:
+        log.warning("aggregator(%s): bad envelope bytes (len=%d): %s",
+                    region_id, len(raw), exc)
+        return
+    # Defensive cross-check: an envelope tagged with a different
+    # region_id is a deployment-time-contract violation per
+    # ADR-0023. Count, log and drop rather than poisoning state.
+    if env.region_id and env.region_id != region_id:
+        _note_envelope_for_other_region(region_id, env.region_id)
+        return
+    await _dispatch_envelope(env, assets_latest)
 
 
 async def _dispatch_envelope(
@@ -357,6 +361,7 @@ _refused_cm_values = 0
 _bad_cm_json = 0
 _bad_cm_asset_ids = 0
 _envelopes_without_asset_id = 0
+_envelopes_for_other_region = 0
 
 
 def refused_nation_pairs() -> int:
@@ -393,6 +398,22 @@ def envelopes_without_asset_id() -> int:
     """How many envelopes with a payload other than a CM record were dropped
     because their asset_id was empty."""
     return _envelopes_without_asset_id
+
+
+def envelopes_for_other_region() -> int:
+    """How many envelopes were dropped because they were tagged with another
+    region's region_id. Any payload; a CM record dropped here is not in the
+    CM sum under `refused_nation_pairs()`."""
+    return _envelopes_for_other_region
+
+
+def _note_envelope_for_other_region(region_id: str, tag: str) -> None:
+    """Count and log an envelope tagged for another region."""
+    global _envelopes_for_other_region
+    _envelopes_for_other_region += 1
+    log.warning("aggregator(%s): dropped envelope tagged region_id=%r "
+                "(cross-region leakage?) (dropped so far: %d)", region_id,
+                tag, _envelopes_for_other_region)
 
 
 def _note_bad_cm_asset_id(whose: str, value) -> None:
