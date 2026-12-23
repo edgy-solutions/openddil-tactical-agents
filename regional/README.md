@@ -71,6 +71,40 @@ follow-up #11 in `openddil-demo/tests/hero_scenario_v3/README.md`.
 | `REGIONAL_HEARTBEAT_INTERVAL_S` | no | `30` | aggregator emit cadence |
 | `REGIONAL_TOP_FACTORS_N` | no | `10` | top-N selection for `region-top-factors` in nation mode; a label class row carries every factor's count, one entry per distinct factor id in its assets' latest statuses, with no cap (the ids are free text from the edges; there is no catalogue to bound them) |
 
+## A rollup row larger than the producer or the broker takes
+
+A label class row has no cap on its entries, so its size has none either.
+Two limits apply, and neither is set by this service or by the chart's
+topic list today: the producer's own request limit (Faust's default,
+1,000,000 bytes) and the topic's or the broker's largest message.
+
+Measured with faust-streaming 0.15.6 and aiokafka 0.11.0 against a
+one-node Redpanda:
+
+| Row | What the producer does |
+|---|---|
+| over the producer's limit (1.2 MB) | `send()` raises `ProducerSendError`; nothing reaches the broker |
+| under it, over the topic's limit (600 kB on a topic that takes 100 kB) | `send()` returns; the delivery fails afterwards with `MessageSizeTooLargeError` |
+| under both (999 kB) | delivered |
+
+Rows sent after a refused one were delivered in both cases.
+
+The aggregator handles both the same way. The row is counted and one
+error line is logged with the stream (`fleet`, `factors` or `wear`), the
+class key, the row's size in bytes, its entry count, the cause, and the
+count of rows not sent for that stream and cause since the process
+started. The row's content is never logged. The sweep goes on to the
+class's other rows and to the other classes.
+
+A class whose row is refused keeps its last delivered row on the topic:
+readers see an older row for that class, not an empty one, until a later
+row fits. The row is not retired, because the class still has assets.
+
+This service has no metrics endpoint, so the count lives in the log line
+and in the process, and starts again at zero on a restart. The image
+installs `faust-streaming` without a pinned release; the behaviour above
+was measured at the release named and is not promised for another.
+
 ## Topic configuration (set in the redpanda-init bootstrap, NOT here)
 
 Fan-in topics are **pipeline internals**, not persistent state. They

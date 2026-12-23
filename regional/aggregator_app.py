@@ -48,6 +48,7 @@ from datetime import timedelta
 from typing import Any
 
 import faust
+from faust.exceptions import ProducerSendError
 
 from google.protobuf.timestamp_pb2 import Timestamp
 from openddil.regional.v1 import (
@@ -619,6 +620,67 @@ async def _send_retirement(
     await out.send(key=key, value=msg.SerializeToString())
 
 
+# ROWS THE BROKER DOES NOT TAKE. A label class row has no size cap (see the
+# top factors comment in _emit_class); the producer and the broker each have
+# a limit. Measured with faust-streaming 0.15.6 and aiokafka 0.11.0 against a
+# one-node Redpanda:
+#   - A value over the producer's own request limit (faust's
+#     producer_max_request_size: 1,000,000 bytes unless set, and this app
+#     does not set it) makes `send()` raise ProducerSendError at the call.
+#     Left alone, that ended the sweep at that row on every tick: the classes
+#     sorted after it got no rows and nothing was retired.
+#   - A value under that limit and over the topic's max.message.bytes makes
+#     `send()` return; the delivery fails afterwards, on the future `send()`
+#     returned, with MessageSizeTooLargeError. Nothing looked at that future,
+#     so the row was lost with only the framework's own warning.
+#   - Sends after either one are delivered.
+# Both are counted here by (stream, cause) since start, and logged with the
+# stream, the class, the row's size and its entry count, never its content.
+# The sweep goes on to the other rows. This app has no metrics endpoint, so
+# the log line carries the running count. The class's last delivered row
+# stays on the compacted topic with its old observed_at. It is not retired:
+# an empty row would say the class has nothing to report.
+_ROWS_NOT_SENT: dict = {}
+
+
+def _row_not_sent(region_id: str, stream: str, cls: str, size: int,
+                  entries: int, cause: str) -> None:
+    count = _ROWS_NOT_SENT.get((stream, cause), 0) + 1
+    _ROWS_NOT_SENT[(stream, cause)] = count
+    log.error("aggregator(%s): %s row for class %s not sent (%s): %d bytes, "
+              "%d entries; the class keeps its last delivered row; %s rows "
+              "not sent for this cause since start: %d",
+              region_id, stream, cls or "<none>", cause, size, entries,
+              stream, count)
+
+
+async def _send_row(out, *, region_id: str, stream: str, cls: str,
+                    value: bytes, entries: int) -> None:
+    """Send one class row. A send the producer refuses, or a delivery that
+    fails afterwards, is counted and logged (see ROWS THE BROKER DOES NOT
+    TAKE) and never raised. Any other exception is raised as before."""
+    size = len(value)
+    try:
+        pending = await out.send(key=_partial_key(region_id, cls), value=value)
+    except ProducerSendError as exc:
+        _row_not_sent(region_id, stream, cls, size, entries,
+                      type(exc.__cause__ or exc).__name__)
+        return
+    watch = getattr(pending, "add_done_callback", None)
+    if watch is None:
+        return
+
+    def _delivered(fut) -> None:
+        if fut.cancelled():
+            return
+        exc = fut.exception()
+        if exc is not None:
+            _row_not_sent(region_id, stream, cls, size, entries,
+                          type(exc).__name__)
+
+    watch(_delivered)
+
+
 def _class_releasable(cls: str) -> list:
     """releasable_to for a class: its members, sorted. The one derivation
     shared by live partials and their retirements."""
@@ -636,8 +698,10 @@ async def _emit_class(
     out_wear_trends,
     label_body: str | None = None,
 ) -> set:
-    """Emit one class's partials; return the stream names actually sent
-    (a subset of {"fleet", "factors", "wear"}; fleet is always present).
+    """Emit one class's partials; return the stream names that had a row
+    to send (a subset of {"fleet", "factors", "wear"}; fleet is always
+    present). A row the broker did not take still counts here, so the class's
+    last delivered row is not retired (see ROWS THE BROKER DOES NOT TAKE).
     `label_body` is set in label mode: `cls` is then the label key and the
     rows carry that label."""
     sent = {"fleet"}
@@ -684,7 +748,9 @@ async def _emit_class(
     )
     fs_msg.observed_at.CopyFrom(now_ts)
     _stamp_provenance(fs_msg.provenance, region_id, now_ts, releasable, **stamp)
-    await out_fleet_summary.send(key=_partial_key(region_id, cls), value=fs_msg.SerializeToString())
+    await _send_row(out_fleet_summary, region_id=region_id, stream="fleet",
+                    cls=cls, value=fs_msg.SerializeToString(),
+                    entries=fs_msg.asset_count)
 
     # ---- top factors -------------------------------------------------------
     factor_counts: dict[str, dict] = {}  # factor_id -> {count, severity_breakdown}
@@ -705,7 +771,10 @@ async def _emit_class(
     # class's assets. The ids are free text set by the edge evaluators, and
     # there is no catalogue of them to check against, so the row's size
     # follows what the edges report. An id leaves the row when no asset's
-    # latest status carries it. Nation mode keeps its top-N cut.
+    # latest status carries it. Nation mode keeps its top-N cut. A row that
+    # grows past what the producer or the broker takes is not sent: it is
+    # counted and logged, and the class keeps its last delivered row (see
+    # ROWS THE BROKER DOES NOT TAKE).
     sorted_factors = sorted(
         factor_counts.items(),
         key=lambda kv: kv[1]["count"],
@@ -723,7 +792,9 @@ async def _emit_class(
                 fc.severity_breakdown[sev_name] = c
         tf_msg.observed_at.CopyFrom(now_ts)
         _stamp_provenance(tf_msg.provenance, region_id, now_ts, releasable, **stamp)
-        await out_top_factors.send(key=_partial_key(region_id, cls), value=tf_msg.SerializeToString())
+        await _send_row(out_top_factors, region_id=region_id, stream="factors",
+                        cls=cls, value=tf_msg.SerializeToString(),
+                        entries=len(tf_msg.factors))
         sent.add("factors")
 
     # ---- wear trends -------------------------------------------------------
@@ -747,7 +818,9 @@ async def _emit_class(
             cw.asset_count = len(ruls)
         wt_msg.observed_at.CopyFrom(now_ts)
         _stamp_provenance(wt_msg.provenance, region_id, now_ts, releasable, **stamp)
-        await out_wear_trends.send(key=_partial_key(region_id, cls), value=wt_msg.SerializeToString())
+        await _send_row(out_wear_trends, region_id=region_id, stream="wear",
+                        cls=cls, value=wt_msg.SerializeToString(),
+                        entries=len(wt_msg.components))
         sent.add("wear")
     return sent
 
