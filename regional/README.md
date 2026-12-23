@@ -17,7 +17,8 @@ single process via `faust.Worker(aggregator, *source_apps)`:
   §A). Owns all RocksDB Tables (`region_<id>_assets_latest` — one row
   per asset, holding latest per-stream contribution). Emits three
   rolled-up topics on heartbeat (`region-fleet-summary`,
-  `region-top-factors`, `region-wear-trends`).
+  `region-top-factors`, `region-wear-trends`), and in label mode a fourth,
+  `region-withheld-tally` (see "The withheld tally").
 
 ## Worker composition coupling (read this before debugging restart loops)
 
@@ -132,6 +133,20 @@ arrives, which may be never. A maintenance status record is written when a
 maintenance event arrives for the asset, so an asset that had a maintenance
 status before the change stays withheld from the fleet row until its next
 maintenance event.
+
+A maintenance status record that `cm-service` wrote before it put a label on
+its records carries none, and nothing rewrites it. In label mode an asset
+whose latest maintenance status record has no label, and which has no
+terminal status, is left out of the fleet row and counted under
+`input_unlabelled_cm`. It is counted in again at the first sweep after a
+maintenance status record with a usable label arrives for it, which takes a
+new maintenance event for that asset, or once it has a terminal status (the
+fleet row then reads the claim alone). The factors and wear rows do not read
+that record and are not affected. So `cm-service` has to be writing labels
+before label mode is switched on here; an asset whose last maintenance event
+is older than that stays out of the fleet row until its next one. The count
+shows in the sweep's withheld line for `fleet` and in the fleet rollup's
+withheld tally (see "The withheld tally"); no class row carries it.
 
 The ordinary withheld line (`<output> withheld N (reasons)`) is written each
 sweep for each output that has something to report. The earlier-entry line
@@ -257,6 +272,75 @@ and in the process, and starts again at zero on a restart. The image
 installs `faust-streaming` without a pinned release; the behaviour above
 was measured at the release named and is not promised for another.
 
+## The withheld tally
+
+In label mode a contributor with no usable label for a rollup forms no class
+and is left out of every class row of that rollup. The aggregator counts
+these per rollup and per sweep, and sends the count as a record of its own,
+`RegionWithheldTally`. It holds counts by reason and nothing else: no asset
+id, no label, no other fact about the contributors left out.
+
+- **One record per rollup per sweep.** Every sweep that gets past the cold
+  start sends three tallies (fleet summary, top factors, wear trends), also
+  when nothing was withheld (an empty map and a total of 0) and also when
+  every contributor was withheld and no class row exists.
+- **Topic and key.** `region-withheld-tally`, compacted. The key is
+  `<region_id>|<rollup>` with the rollup as `fleet_summary`, `top_factors` or
+  `wear_trends`. It is built from the value's own region and rollup fields.
+- **Total and time.** `withheld_total` is the sum of the map that is sent.
+  `observed_at` is the time of the sweep, the same as on the class rows of
+  that sweep.
+- **Reason names.** A reason is a fixed lower-case word: a letter, then
+  letters, digits and underscores, 64 characters at most. The count of any
+  other name is added under the word `reason_name_refused`, and the log
+  gets one error line with how many names were refused, their total count
+  and the length of each, never the name. A count that is not a positive
+  whole number is left out, and the log gets one error line with the number
+  of counts left out, the number left out so far in this process, and
+  nothing else about them (`... %d withheld counts left out of the tally
+  (not a positive whole number); %d so far`). The "so far" number counts
+  every time a count was left out since the process started: an entry that
+  stays bad is counted again at every sweep, so it is not the number of bad
+  entries.
+- **Sending.** A tally goes through the same send as a class row. A tally the
+  producer refuses, a delivery that fails and a delivery nobody reports are
+  counted and logged as for a class row, under stream `tally` with the rollup
+  name (`fleet_summary`, `top_factors`, `wear_trends`) in the class position.
+  A reader can tell a stale tally only by its time.
+- **Label mode only.** Nation mode sends no tally; its withheld counts stay in
+  the log. After a change from label mode to nation mode the last tallies stay
+  on the topic with their old time, and nothing retires them. A tally is never
+  written into the table of emitted partials.
+- **A tally at every sweep once one was sent.** Once a process has sent a
+  tally for a rollup, it sends one for that rollup at every sweep, also when
+  the table of assets is empty (an empty map and a total of 0). A process
+  that has never sent a tally sends nothing on an empty table. After a
+  restart with an empty table the process has no memory of an earlier tally,
+  so the earlier tally stays on the topic. A reader sees such a stale tally
+  by its time: `observed_at` is the time of the sweep that counted, and it
+  stays at the last sweep before the restart while newer class rows, or
+  nothing, arrive. A start does not send a zero by itself because on an empty
+  table a zero is true only if the region is really empty, and a process
+  cannot tell an empty region from a table that is not restored yet.
+- **Who reads it.** The tally is for the rollup's owner only. The gateway
+  keeps that rule, for readers that come through the gateway. The broker
+  itself keeps no read rule for the topic (the chart sets none), so a client
+  that can read the root broker's topics directly can read it, with a
+  gateway route or without one. Such a reader learns that withheld
+  contributors exist, how many, and under which reason word; it learns no
+  asset id, no label text and no dimension value.
+- **A region that stops.** A region whose aggregator stops leaves its last
+  tally on the topic. Nothing retires a tally.
+- **What the tally does not carry.** The wear drop count, the two send
+  counts (rows not sent, deliveries unknown) and the running count of counts
+  left out of a tally are in the log and in the process only.
+- **The message must exist.** Label mode refuses to start when the contracts
+  package has no `region_withheld_tally_pb2` module. Nation mode starts with
+  such a package.
+- **The topic must exist.** The aggregator does not create
+  `region-withheld-tally`; it must exist at the broker. What a send to a
+  missing topic does: not measured.
+
 ## Topic configuration (set in the redpanda-init bootstrap, NOT here)
 
 Fan-in topics are **pipeline internals**, not persistent state. They
@@ -272,4 +356,5 @@ accumulate forever:
 
 The three **output** topics (`region-fleet-summary`, `region-top-factors`,
 `region-wear-trends`) are compacted-by-region-id and produced one row
-per region per heartbeat — see `redpanda-init` for exact settings.
+per region per heartbeat — see `redpanda-init` for exact settings. The
+fourth, `region-withheld-tally`, is compacted too; see "The withheld tally".

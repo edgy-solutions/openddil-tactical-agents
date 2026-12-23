@@ -55,7 +55,8 @@ class _Rig:
         _run(agg._emit_rollups(
             region_id=REGION, assets_latest=self.assets, emitted=self.emitted,
             out_fleet_summary=self.fleet, out_top_factors=self.factors,
-            out_wear_trends=self.wear))
+            out_wear_trends=self.wear,
+            out_withheld_tally=_Topic()))
 
     def fleet_msgs(self):
         out = {}
