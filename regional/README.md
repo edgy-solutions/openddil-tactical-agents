@@ -71,6 +71,23 @@ follow-up #11 in `openddil-demo/tests/hero_scenario_v3/README.md`.
 | `REGIONAL_HEARTBEAT_INTERVAL_S` | no | `30` | aggregator emit cadence |
 | `REGIONAL_TOP_FACTORS_N` | no | `10` | top-N selection for `region-top-factors` in nation mode; a label class row carries every factor's count, one entry per distinct factor id in its assets' latest statuses, with no cap (the ids are free text from the edges; there is no catalogue to bound them) |
 
+## Which labels class an asset
+
+Each output classes an asset by the labels of the inputs that output reads,
+and an asset can sit in a different class in each output. The fleet row reads
+the operational claim alone once the asset has a terminal status, and the
+logistics and CM records before that; the factors row reads logistics; the
+wear row reads sustainment. Each input keeps its own label (and nation pair)
+from its latest record. Where the fleet row reads two inputs it uses the
+high-water of the logistics and CM labels. An input sent without a label
+withholds the asset from the outputs that read it, and the withheld count is
+logged with the output and the reason, never with asset ids. An entry written
+before this change is withheld from each output until that output's inputs
+send again.
+
+Wear accumulates across sustainment records and is classed by the latest
+record's label.
+
 ## A rollup row larger than the producer or the broker takes
 
 A label class row has no cap on its entries, so its size has none either.

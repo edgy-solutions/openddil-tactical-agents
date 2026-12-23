@@ -22,6 +22,7 @@ from openddil.regional.v1 import region_wear_trends_pb2 as wt_pb
 import aggregator_app as agg
 from openddil_labels.lk2 import compile_label
 from openddil_labels.rollup import admits_class, class_key
+from tests._slots import fill_slots
 
 REGION = "region-east"
 POLICY_A = "urn:oid:1.3.6.1.4.1.32473.2"
@@ -79,7 +80,7 @@ def _dims(nation="ATL", release=(), holder=()):
 
 def _labelled(policy_id=POLICY_A, dims=None, key="lk2:contributor"):
     body = {"policy": policy_id, "v": 2, "dims": dims or _dims()}
-    return agg.AssetState(label_key=key, label_body=json.dumps(body))
+    return fill_slots(agg.AssetState(), key=key, body=json.dumps(body))
 
 
 class _Rig:
@@ -112,8 +113,8 @@ def _class_part(kafka_key):
 def test_label_mode_off_keeps_nation_classes():
     assert agg._LABEL_POLICY is None
     r = _Rig()
-    r.assets["a1"] = agg.AssetState(releasable_to=["ATL"])
-    r.assets["a2"] = agg.AssetState()
+    r.assets["a1"] = fill_slots(agg.AssetState(), release=["ATL"])
+    r.assets["a2"] = fill_slots(agg.AssetState())
     r.sweep()
     assert set(r.fleet_msgs()) == {REGION + "|", REGION + "|ATL"}
     assert set(r.emitted) == {"fleet|", "fleet|ATL"}
@@ -172,23 +173,24 @@ def test_admits_class_reads_the_row_the_way_the_gateway_will():
 def test_unlabelled_refused_and_other_policy_form_no_class(caplog):
     agg._LABEL_POLICY = _policy(POLICY_A)
     r = _Rig()
-    r.assets["SECRET-ID-1"] = agg.AssetState()  # unlabelled
-    r.assets["SECRET-ID-2"] = agg.AssetState(label_key="refused:no_label")
+    r.assets["SECRET-ID-1"] = fill_slots(agg.AssetState())  # unlabelled
+    r.assets["SECRET-ID-2"] = fill_slots(agg.AssetState(), key="refused:no_label")
     r.assets["SECRET-ID-3"] = _labelled(policy_id=POLICY_B)
-    r.assets["SECRET-ID-4"] = agg.AssetState(label_key="lk2:x", label_body="{not json")
+    r.assets["SECRET-ID-4"] = fill_slots(agg.AssetState(), key="lk2:x", body="{not json")
     with caplog.at_level(logging.INFO, logger="faust_regional.aggregator"):
         r.sweep()
     assert not r.fleet.sent and not r.emitted
-    lines = [m for m in caplog.messages if "withheld" in m]
-    assert lines == [f"aggregator({REGION}): withheld 4 (no_label=3, other_policy=1)"]
-    assert "SECRET-ID" not in lines[0]
+    lines = [m for m in caplog.messages if "fleet withheld" in m]
+    assert lines == [f"aggregator({REGION}): fleet withheld 4 "
+                     "(input_unlabelled:logistics=3, other_policy=1)"]
+    assert all("SECRET-ID" not in m for m in caplog.messages)
 
 
 def test_withheld_contributor_is_not_in_a_class_row():
     agg._LABEL_POLICY = _policy(POLICY_A)
     r = _Rig()
     r.assets["a1"] = _labelled()
-    r.assets["a2"] = agg.AssetState()
+    r.assets["a2"] = fill_slots(agg.AssetState())
     r.sweep()
     (m,) = r.fleet_msgs().values()
     assert m.asset_count == 1
@@ -224,7 +226,7 @@ def test_policy_change_retires_old_keys_with_their_old_labels():
 
 def test_mode_switch_retires_nation_keys_the_nation_way():
     r = _Rig()
-    r.assets["a1"] = agg.AssetState(releasable_to=["ATL"])
+    r.assets["a1"] = fill_slots(agg.AssetState(), release=["ATL"])
     r.sweep()
     assert r.emitted == {"fleet|ATL": True}
     agg._LABEL_POLICY = _policy(POLICY_A)
@@ -271,11 +273,16 @@ def test_carry_labels_copies_provenance_label():
     prov.label.key = "lk2:abc"
     prov.label.body = b'{"policy":"p","v":2,"dims":{}}'
     st = agg.AssetState()
-    agg._carry_labels(st, prov)
-    assert st.label_key == "lk2:abc" and st.label_body == '{"policy":"p","v":2,"dims":{}}'
-    st2 = agg.AssetState(label_key="keep")
-    agg._carry_labels(st2, tpb.Provenance())
-    assert st2.label_key == "keep"
+    agg._carry_labels(st, "logistics", prov)
+    assert st.labels["logistics"] == {
+        "key": "lk2:abc", "body": '{"policy":"p","v":2,"dims":{}}',
+        "nation": "", "release": []}
+    # The slot holds the latest record of its input: a record with no label
+    # leaves an empty value there, and other inputs' slots are not touched.
+    agg._carry_labels(st, "sustainment", prov)
+    agg._carry_labels(st, "logistics", tpb.Provenance())
+    assert st.labels["logistics"]["key"] == ""
+    assert st.labels["sustainment"]["key"] == "lk2:abc"
 
 
 def test_lk2_body_as_stamped_forms_a_class():
@@ -285,8 +292,8 @@ def test_lk2_body_as_stamped_forms_a_class():
     agg._LABEL_POLICY = pol
     key, body = compile_label(_dims(holder=["H1"]), pol.declaration, life=None)
     assert body["dims"]["nation"]["author"] == ["ATL"]
-    st = agg.AssetState(label_key=key, label_body=json.dumps(body))
-    classes, withheld = agg._partition_by_label([("a1", st)], pol)
+    st = fill_slots(agg.AssetState(), key=key, body=json.dumps(body))
+    classes, withheld = agg._partition_by_label([("a1", st)], pol, "fleet")
     assert withheld == {} and len(classes) == 1
     (ckey, (cbody, members)), = classes.items()
     assert ckey.startswith("lk2:") and [a for a, _ in members] == ["a1"]
@@ -306,13 +313,14 @@ def test_two_author_body_is_withheld_not_admissible(caplog):
          "data_rights_holder": []}, pol.declaration, life=None)
     assert body["dims"]["nation"]["author"] == ["ATL", "BDR"]
     r = _Rig()
-    r.assets["a1"] = agg.AssetState(label_key=key, label_body=json.dumps(body))
-    r.assets["a2"] = agg.AssetState()
+    r.assets["a1"] = fill_slots(agg.AssetState(), key=key, body=json.dumps(body))
+    r.assets["a2"] = fill_slots(agg.AssetState())
     with caplog.at_level(logging.INFO, logger="faust_regional.aggregator"):
         r.sweep()
     assert not r.fleet.sent
-    assert [m for m in caplog.messages if "withheld" in m] == [
-        f"aggregator({REGION}): withheld 2 (label_body_not_admissible=1, no_label=1)"]
+    assert [m for m in caplog.messages if "fleet withheld" in m] == [
+        f"aggregator({REGION}): fleet withheld 2 "
+        "(input_unlabelled:logistics=1, label_body_not_admissible=1)"]
 
 
 def test_env_policy_loading(tmp_path):
@@ -389,7 +397,7 @@ def test_factor_below_n_in_every_class_leads_when_rows_are_added(monkeypatch):
 def test_nation_mode_keeps_its_top_n_cut(monkeypatch):
     monkeypatch.setattr(agg, "_TOP_FACTORS_N", 10)
     r = _Rig()
-    st = agg.AssetState(originator_nation="ATL", releasable_to=["ATL"])
+    st = fill_slots(agg.AssetState(), nation="ATL", release=["ATL"])
     st.logistics_factors = [(f"F{i:02d}", "HIGH") for i in range(12)]
     r.assets["a1"] = st
     r.sweep()

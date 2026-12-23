@@ -39,6 +39,8 @@ follow-up #11's sustainment-data test fixtures.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import os
@@ -71,10 +73,11 @@ from severity import (
 _VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
 if _VENDOR_DIR not in sys.path:
     sys.path.insert(0, _VENDOR_DIR)
+from openddil_labels.admission import high_water  # noqa: E402
 from openddil_labels.policy import Policy, PolicyError, policy_from_data  # noqa: E402
 from openddil_labels.lk2 import NoKey  # noqa: E402
 from openddil_labels.pdp import label_from_body  # noqa: E402
-from openddil_labels.rollup import NO_LABEL, class_key, split_by_audience  # noqa: E402
+from openddil_labels.rollup import class_key, split_by_audience  # noqa: E402
 
 log = logging.getLogger("faust_regional.aggregator")
 
@@ -84,7 +87,7 @@ log = logging.getLogger("faust_regional.aggregator")
 _LABEL_POLICY: Policy | None = None
 
 # Reason for a contributor whose label body was declared under a policy other
-# than the active one. split_by_audience sees it as no_label.
+# than the active one.
 OTHER_POLICY = "other_policy"
 # Reason for a body under the active policy that label_from_body cannot turn
 # into an admission label (several authors, or malformed).
@@ -141,14 +144,21 @@ class AssetState(faust.Record, serializer="json"):
     # reappear with no terminal claim (see _apply_operational_claim).
     # "destroyed" and "removed" are never cleared.
     operational_status: str = ""
-    # ADR-0029 releasability, carried per contributor so a rollup can be
-    # composed from them. Defaults are the UNLABELLED state, and unlabelled
-    # is not "releasable to everyone" -- see _partition_by_audience.
+    # One label slot per input: "logistics", "sustainment", "claim", "cm".
+    # Each value is {"key": str, "body": str, "nation": str, "release": list}
+    # and describes the latest record of that input ("" / [] where the record
+    # carried none). A slot is written whole by _carry_labels or
+    # _apply_cm_state, by replacing this dict, never by editing it in place.
+    # Defaults are the UNLABELLED state, and unlabelled is not "releasable to
+    # everyone" -- see _partition_by_audience. Each rollup output reads only
+    # the slots of its own inputs (see _output_inputs).
+    labels: dict = {}
+    # The single label and nation pair that entries written before the slots
+    # carry. They stay declared so those entries still load. Nothing reads or
+    # writes them any more; an old entry is withheld from each output until
+    # that output's inputs send again.
     originator_nation: str = ""
     releasable_to: list = []
-    # ADR-0055 label, carried per contributor (provenance.label.key / .body).
-    # "" is the unlabelled default, and what an old table entry reads as.
-    # label_body is the JSON body as text.
     label_key: str = ""
     label_body: str = ""
 
@@ -387,7 +397,7 @@ async def _apply_logistics_status(env, assets_latest) -> None:
     ]
     state.last_updated_ns = int(time.time() * 1_000_000_000)
     state.last_source_edge_id = env.source_edge_id or ""
-    _carry_labels(state, upd.provenance)
+    _carry_labels(state, "logistics", upd.provenance)
     assets_latest[asset_id] = state
 
 
@@ -414,7 +424,7 @@ async def _apply_derived_sustainment(env, assets_latest) -> None:
     # default, and the result crashed the agent on every derived-sustainment
     # event -- silently from the outside, since the pod stayed 1/1 Running and
     # only the emission stopped.
-    _carry_labels(state, ete.provenance)
+    _carry_labels(state, "sustainment", ete.provenance)
     assets_latest[asset_id] = state
 
 
@@ -455,7 +465,7 @@ async def _apply_operational_claim(env, assets_latest) -> None:
     state.operational_status = status
     state.last_updated_ns = int(time.time() * 1_000_000_000)
     state.last_source_edge_id = env.source_edge_id or ""
-    _carry_labels(state, ete.provenance)
+    _carry_labels(state, "claim", ete.provenance)
     assets_latest[asset_id] = state
 
 
@@ -468,12 +478,40 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
     state.cm_lifecycle = int(envelope_json.get("lifecycle") or 0)
     state.last_updated_ns = int(time.time() * 1_000_000_000)
     state.last_source_edge_id = envelope_json.get("edge_id") or state.last_source_edge_id
-    prov = envelope_json.get("provenance") or {}
-    if prov.get("originator_nation"):
-        state.originator_nation = str(prov["originator_nation"])
-    if prov.get("releasable_to"):
-        state.releasable_to = [str(x) for x in prov["releasable_to"]]
+    _set_slot(state, "cm", *_cm_slot_fields(envelope_json))
     assets_latest[asset_id] = state
+
+
+def _cm_slot_fields(envelope_json: dict):
+    """(key, body, nation, release) of a cm-state payload. The nation pair is
+    read from the top level, or from a `provenance` member when the top level
+    has neither key. The label is the top-level `label` member: its body is
+    base64 of the JSON body bytes. Anything unusable gives "" and "". Nothing
+    read here is logged."""
+    src = envelope_json
+    if ("originator_nation" not in envelope_json
+            and "releasable_to" not in envelope_json):
+        prov = envelope_json.get("provenance")
+        if isinstance(prov, dict):
+            src = prov
+    nation = src.get("originator_nation") or ""
+    release = src.get("releasable_to") or []
+    nation = str(nation)
+    release = [str(x) for x in release] if isinstance(release, list) else []
+    key = body = ""
+    label = envelope_json.get("label")
+    if isinstance(label, dict):
+        lkey, lbody = label.get("key"), label.get("body")
+        if isinstance(lkey, str) and lkey and isinstance(lbody, str):
+            if lkey.startswith("refused:"):
+                key = lkey
+            else:
+                try:
+                    body = base64.b64decode(lbody, validate=True).decode("utf-8")
+                    key = lkey
+                except (binascii.Error, ValueError):
+                    body = ""
+    return key, body, nation, release
 
 
 # ---------------------------------------------------------------------------
@@ -512,28 +550,32 @@ async def _emit_rollups(
     # nation audience, exactly as before.
     policy = _LABEL_POLICY
     labels: dict = {}  # label_key -> body text, label mode only
-    if policy is not None:
-        by_label, withheld = _partition_by_label(snapshot, policy)
-        if withheld:
-            log.info("aggregator(%s): withheld %d (%s)", region_id,
-                     sum(withheld.values()),
-                     ", ".join(f"{r}={n}" for r, n in sorted(withheld.items())))
-        classes = {k: members for k, (_body, members) in by_label.items()}
-        labels = {k: _compact_json(body) for k, (body, _m) in by_label.items()}
-    else:
-        classes = _partition_by_audience(snapshot)
-    for cls, members in sorted(classes.items()):
-        streams = await _emit_class(
-            region_id=region_id,
-            cls=cls,
-            snapshot=members,
-            now_ts=now_ts,
-            out_fleet_summary=out_fleet_summary,
-            out_top_factors=out_top_factors,
-            out_wear_trends=out_wear_trends,
-            label_body=labels.get(cls),
-        )
-        sent.update(f"{stream}|{cls}" for stream in streams)
+    # One partition per output: each output classes an asset by the labels of
+    # the inputs that output reads (see _output_inputs).
+    emitters = (
+        ("fleet", _emit_fleet, out_fleet_summary),
+        ("factors", _emit_factors, out_top_factors),
+        ("wear", _emit_wear, out_wear_trends),
+    )
+    for output, emit, topic in emitters:
+        if policy is not None:
+            by_label, withheld = _partition_by_label(snapshot, policy, output)
+            if withheld:
+                log.info("aggregator(%s): %s withheld %d (%s)", region_id,
+                         output, sum(withheld.values()),
+                         ", ".join(f"{r}={n}"
+                                   for r, n in sorted(withheld.items())))
+            classes = {k: members for k, (_body, members) in by_label.items()}
+            for k, (body, _m) in by_label.items():
+                labels[k] = _compact_json(body)
+        else:
+            classes = _partition_by_audience(snapshot, output)
+        for cls, members in sorted(classes.items()):
+            if await emit(region_id=region_id, cls=cls, members=members,
+                          now_ts=now_ts, out=topic,
+                          label_body=labels.get(cls) if policy is not None
+                          else None):
+                sent.add(f"{output}|{cls}")
 
     # RETIRE WHAT VANISHED. The output topics are compacted and the projector
     # upserts on (region_id, releasability_class), so a partial that is simply
@@ -779,37 +821,34 @@ def _class_releasable(cls: str) -> list:
     return sorted(x for x in cls.split(",") if x)
 
 
-async def _emit_class(
+def _class_stamp(cls: str, label_body: str | None):
+    """(releasable_to, stamp kwargs) of one class's rows.
+
+    The class IS the audience. A partial claims no originator -- its class
+    is who may see it, not who wrote it -- so the §4 disjunction's first
+    branch stays closed and access is decided by the class alone.
+    In label mode `cls` is a label key, not a nation list: release comes
+    from the class label's nation value, and _class_releasable must not see it.
+    """
+    if label_body is not None:
+        return (_body_releasable(label_body),
+                {"label_key": cls, "label_body": label_body})
+    return _class_releasable(cls), {}
+
+
+async def _emit_fleet(
     *,
     region_id: str,
     cls: str,
-    snapshot,
+    members,
     now_ts,
-    out_fleet_summary,
-    out_top_factors,
-    out_wear_trends,
+    out,
     label_body: str | None = None,
-) -> set:
-    """Emit one class's partials; return the stream names that had a row
-    to send (a subset of {"fleet", "factors", "wear"}; fleet is always
-    present). A row the broker did not take still counts here, so the class's
-    last delivered row is not retired (see ROWS THE BROKER DOES NOT TAKE).
-    `label_body` is set in label mode: `cls` is then the label key and the
-    rows carry that label."""
-    sent = {"fleet"}
-    # The class IS the audience. A partial claims no originator -- its class
-    # is who may see it, not who wrote it -- so the §4 disjunction's first
-    # branch stays closed and access is decided by the class alone.
-    # In label mode `cls` is a label key, not a nation list: release comes
-    # from the class label's nation value, and _class_releasable must not see it.
-    if label_body is not None:
-        releasable = _body_releasable(label_body)
-        stamp = {"label_key": cls, "label_body": label_body}
-    else:
-        releasable = _class_releasable(cls)
-        stamp = {}
-
-    # ---- fleet summary -----------------------------------------------------
+) -> bool:
+    """Send one class's fleet summary row; return True (a fleet row is always
+    sent). `label_body` is set in label mode: `cls` is then the label key and
+    the row carries that label."""
+    releasable, stamp = _class_stamp(cls, label_body)
     # ADR-0044 §3: an asset with a terminal operational_status is counted in
     # its own destroyed/deactivated/removed column and NOT in a severity
     # bucket -- the claim made once at the edge (sim-dis-mapping.yaml:306)
@@ -819,7 +858,7 @@ async def _emit_class(
         "nominal": 0, "degraded": 0, "critical": 0, "non_operational": 0,
         "destroyed": 0, "deactivated": 0, "removed": 0,
     }
-    for _asset_id, state in snapshot:
+    for _asset_id, state in members:
         if state.operational_status:
             counts[state.operational_status] = counts[state.operational_status] + 1
             continue
@@ -840,13 +879,27 @@ async def _emit_class(
     )
     fs_msg.observed_at.CopyFrom(now_ts)
     _stamp_provenance(fs_msg.provenance, region_id, now_ts, releasable, **stamp)
-    await _send_row(out_fleet_summary, region_id=region_id, stream="fleet",
+    await _send_row(out, region_id=region_id, stream="fleet",
                     cls=cls, value=fs_msg.SerializeToString(),
                     entries=fs_msg.asset_count)
+    return True
 
-    # ---- top factors -------------------------------------------------------
+
+async def _emit_factors(
+    *,
+    region_id: str,
+    cls: str,
+    members,
+    now_ts,
+    out,
+    label_body: str | None = None,
+) -> bool:
+    """Send one class's top factors row if it has any factor; return True when
+    a row was sent. A row the broker did not take still counts, so the class's
+    last delivered row is not retired (see ROWS THE BROKER DOES NOT TAKE)."""
+    releasable, stamp = _class_stamp(cls, label_body)
     factor_counts: dict[str, dict] = {}  # factor_id -> {count, severity_breakdown}
-    for _asset_id, state in snapshot:
+    for _asset_id, state in members:
         for factor_id, sev_name in (state.logistics_factors or []):
             entry = factor_counts.setdefault(
                 factor_id,
@@ -874,81 +927,105 @@ async def _emit_class(
     )
     if label_body is None:
         sorted_factors = sorted_factors[:_TOP_FACTORS_N]
-    if sorted_factors:
-        tf_msg = tf_pb.RegionTopFactors(region_id=region_id)
-        for factor_id, entry in sorted_factors:
-            fc = tf_msg.factors.add()
-            fc.factor_id = factor_id
-            fc.count = entry["count"]
-            for sev_name, c in entry["severity_breakdown"].items():
-                fc.severity_breakdown[sev_name] = c
-        tf_msg.observed_at.CopyFrom(now_ts)
-        _stamp_provenance(tf_msg.provenance, region_id, now_ts, releasable, **stamp)
-        await _send_row(out_top_factors, region_id=region_id, stream="factors",
-                        cls=cls, value=tf_msg.SerializeToString(),
-                        entries=len(tf_msg.factors))
-        sent.add("factors")
+    if not sorted_factors:
+        return False
+    tf_msg = tf_pb.RegionTopFactors(region_id=region_id)
+    for factor_id, entry in sorted_factors:
+        fc = tf_msg.factors.add()
+        fc.factor_id = factor_id
+        fc.count = entry["count"]
+        for sev_name, c in entry["severity_breakdown"].items():
+            fc.severity_breakdown[sev_name] = c
+    tf_msg.observed_at.CopyFrom(now_ts)
+    _stamp_provenance(tf_msg.provenance, region_id, now_ts, releasable, **stamp)
+    await _send_row(out, region_id=region_id, stream="factors",
+                    cls=cls, value=tf_msg.SerializeToString(),
+                    entries=len(tf_msg.factors))
+    return True
 
-    # ---- wear trends -------------------------------------------------------
+
+async def _emit_wear(
+    *,
+    region_id: str,
+    cls: str,
+    members,
+    now_ts,
+    out,
+    label_body: str | None = None,
+) -> bool:
+    """Send one class's wear trends row if it has any component; return True
+    when a row was sent (a refused row still counts, as for factors)."""
+    releasable, stamp = _class_stamp(cls, label_body)
     # Per the mixed-unit handling rule: group by (component_id, unit).
     # Each bucket gets its own ComponentWearTrend row.
     by_comp_unit: dict[tuple[str, str], list[float]] = {}
-    for _asset_id, state in snapshot:
+    for _asset_id, state in members:
         for comp_id, entry in (state.sustainment_wear or {}).items():
             unit = (entry or {}).get("unit") or ""
             rul = (entry or {}).get("rul")
             if rul is None:
                 continue
             by_comp_unit.setdefault((comp_id, unit), []).append(float(rul))
-    if by_comp_unit:
-        wt_msg = wt_pb.RegionWearTrends(region_id=region_id)
-        for (comp_id, unit), ruls in sorted(by_comp_unit.items()):
-            cw = wt_msg.components.add()
-            cw.component_id = comp_id
-            cw.unit = unit
-            cw.mean_rul_remaining = sum(ruls) / len(ruls)
-            cw.asset_count = len(ruls)
-        wt_msg.observed_at.CopyFrom(now_ts)
-        _stamp_provenance(wt_msg.provenance, region_id, now_ts, releasable, **stamp)
-        await _send_row(out_wear_trends, region_id=region_id, stream="wear",
-                        cls=cls, value=wt_msg.SerializeToString(),
-                        entries=len(wt_msg.components))
-        sent.add("wear")
-    return sent
+    if not by_comp_unit:
+        return False
+    wt_msg = wt_pb.RegionWearTrends(region_id=region_id)
+    for (comp_id, unit), ruls in sorted(by_comp_unit.items()):
+        cw = wt_msg.components.add()
+        cw.component_id = comp_id
+        cw.unit = unit
+        cw.mean_rul_remaining = sum(ruls) / len(ruls)
+        cw.asset_count = len(ruls)
+    wt_msg.observed_at.CopyFrom(now_ts)
+    _stamp_provenance(wt_msg.provenance, region_id, now_ts, releasable, **stamp)
+    await _send_row(out, region_id=region_id, stream="wear",
+                    cls=cls, value=wt_msg.SerializeToString(),
+                    entries=len(wt_msg.components))
+    return True
 
 
-def _carry_labels(state, provenance) -> None:
-    """Copy a contributor's releasability onto its AssetState, if it has any."""
-    if getattr(provenance, "originator_nation", ""):
-        state.originator_nation = provenance.originator_nation
-    if getattr(provenance, "releasable_to", None):
-        state.releasable_to = list(provenance.releasable_to)
-    # The full label, when the record carries one. Only the proto provenance
-    # reaches here; an absent label leaves the state as it was.
+def _set_slot(state, name: str, key: str, body: str, nation: str,
+              release: list) -> None:
+    """Write one input's label slot whole, replacing the dict."""
+    slots = dict(state.labels or {})
+    slots[name] = {"key": key, "body": body, "nation": nation,
+                   "release": list(release)}
+    state.labels = slots
+
+
+def _carry_labels(state, input_name: str, provenance) -> None:
+    """Write `input_name`'s slot from a record's provenance. The slot
+    describes this record only: a record with no label or no nation leaves
+    an empty value there, and the earlier value is not kept."""
+    nation = getattr(provenance, "originator_nation", "") or ""
+    release = list(getattr(provenance, "releasable_to", None) or [])
+    key = body = ""
+    # Only the proto provenance reaches here.
     has_label = getattr(provenance, "HasField", None)
     if has_label is not None and provenance.HasField("label"):
         try:
             body = bytes(provenance.label.body).decode("utf-8")
         except UnicodeDecodeError:
             body = ""
-        state.label_key = provenance.label.key
-        state.label_body = body
+        key = provenance.label.key
+    _set_slot(state, input_name, key, body, nation, release)
 
 
-def _effective_audience(state) -> frozenset:
-    """Who may see this ONE contributor.
+def _slot_audience(slot) -> frozenset:
+    """Who may see this ONE input of an asset, from its slot (or None).
 
     The §4 predicate is a disjunction, so a row is visible to its own
     originator nation as well as to everyone it was released to:
 
-        effective(asset) = {originator_nation} u releasable_to
+        audience(input) = {nation} u release
 
-    Intersecting bare `releasable_to` sets ignored the first half and made
+    Intersecting bare release lists ignored the first half and made
     rollups invisible to the very nation entitled to every contributor -- a
     floor that denied the only audience that should have passed.
     """
-    out = set(getattr(state, "releasable_to", None) or [])
-    nation = getattr(state, "originator_nation", "") or ""
+    if not slot:
+        return frozenset()
+    out = set(slot.get("release") or [])
+    nation = slot.get("nation") or ""
     if nation:
         out.add(nation)
     return frozenset(out)
@@ -979,20 +1056,52 @@ def _body_releasable(body_text: str) -> list:
         return []
 
 
-def _contributor_label(state, policy):
-    """(label | None, reason | None) for one contributor. label is None
-    unless the key is present and not `refused:`, the body parses, the body's
-    policy is the active one, and label_from_body accepts it. reason is
-    OTHER_POLICY or NOT_ADMISSIBLE when that is why; None otherwise (no_label)."""
-    key = getattr(state, "label_key", "") or ""
+def _seen(state, name: str) -> bool:
+    """True when `name`'s input has been applied to this asset: its slot
+    exists, or the state holds that input's data without a slot (an entry
+    written before the slots)."""
+    if name in (state.labels or {}):
+        return True
+    if name == "logistics":
+        return bool(state.logistics_severity != 0 or state.logistics_factors)
+    if name == "cm":
+        return bool(state.cm_overall_status != 0 or state.cm_lifecycle != 0)
+    if name == "sustainment":
+        return bool(state.sustainment_wear)
+    if name == "claim":
+        return state.operational_status != ""
+    return False
+
+
+def _output_inputs(state, output: str) -> list:
+    """The seen inputs of `output` for this asset, in the order logistics, cm.
+
+    fleet reads the operational claim alone once the asset has a terminal
+    status, and logistics and CM before that; factors read logistics; wear
+    reads sustainment. A wear row accumulates across sustainment records and
+    is classed by the latest record's label."""
+    if output == "fleet":
+        names = (["claim"] if state.operational_status != ""
+                 else ["logistics", "cm"])
+    elif output == "factors":
+        names = ["logistics"]
+    else:
+        names = ["sustainment"]
+    return [n for n in names if _seen(state, n)]
+
+
+def _slot_label(state, name: str, policy):
+    """(label | None, reason | None) for one input of one asset."""
+    slot = (state.labels or {}).get(name) or {}
+    key = slot.get("key") or ""
     if not key or key.startswith("refused:"):
-        return None, None
+        return None, f"input_unlabelled:{name}"
     try:
-        body = json.loads(state.label_body)
+        body = json.loads(slot.get("body") or "")
     except (ValueError, TypeError):
-        return None, None
+        return None, f"input_unlabelled:{name}"
     if not isinstance(body, dict):
-        return None, None
+        return None, f"input_unlabelled:{name}"
     if body.get("policy") != policy.policy_id:
         return None, OTHER_POLICY
     label = label_from_body(body)
@@ -1001,35 +1110,55 @@ def _contributor_label(state, policy):
     return label, None
 
 
-def _partition_by_label(snapshot, policy):
-    """Label mode. Group contributors by full label under the active policy.
+def _output_label(state, output: str, policy):
+    """(label | None, reason | None) of one asset for one output. One usable
+    label is that label; two are combined by high_water. The first input that
+    fails decides the reason. A fleet asset with no seen input is `no_input`;
+    for the other outputs the caller has already left such an asset out."""
+    names = _output_inputs(state, output)
+    if not names:
+        return None, ("no_input" if output == "fleet" else None)
+    labels = []
+    for name in names:
+        label, why = _slot_label(state, name, policy)
+        if why:
+            return None, why
+        labels.append(label)
+    if len(labels) == 1:
+        return labels[0], None
+    label = high_water(labels, policy.declaration, single_authorship=True)
+    if label is None:
+        return None, "high_water_failed"
+    return label, None
+
+
+def _partition_by_label(snapshot, policy, output: str):
+    """Label mode. Group the assets of one output by full label under the
+    active policy.
 
     Returns ({label_key: (body, [(asset_id, state), ...])}, {reason: count}).
-    A contributor with no usable label forms no class and is only counted
-    (reason no_label, or other_policy for a body under another policy). A
-    class that gets no key is withheld whole (class_key_<reason>); no row is
-    ever emitted without a key. The tally holds counts, never asset ids.
+    An asset with no usable label for this output forms no class and is only
+    counted under its reason (see _output_label). An asset that does not take
+    part in a factors or wear output is skipped. A class that gets no key is
+    withheld whole (class_key_<reason>); no row is ever emitted without a key.
+    The tally holds counts, never asset ids.
     """
     declaration = policy.declaration
     by_id = {}
     contributors = []
-    apart: dict = {}
+    withheld: dict = {}
     for asset_id, state in snapshot:
-        label, why = _contributor_label(state, policy)
+        if output != "fleet" and not _output_inputs(state, output):
+            continue
+        label, why = _output_label(state, output, policy)
         if why:
-            apart[why] = apart.get(why, 0) + 1
+            withheld[why] = withheld.get(why, 0) + 1
+            continue
         by_id[asset_id] = state
         contributors.append((asset_id, label))
     split = split_by_audience(contributors, declaration)
-    withheld = dict(split.withheld_by_reason)
-    if apart:
-        # split_by_audience saw those as no_label; report them apart.
-        left = withheld.get(NO_LABEL, 0) - sum(apart.values())
-        if left > 0:
-            withheld[NO_LABEL] = left
-        else:
-            withheld.pop(NO_LABEL, None)
-        withheld.update(apart)
+    for reason, n in split.withheld_by_reason:
+        withheld[reason] = withheld.get(reason, 0) + n
     classes = {}
     for cls in split.classes:
         res = class_key(cls.label, declaration)
@@ -1054,11 +1183,12 @@ def _partial_key(region_id: str, cls: str) -> str:
     return region_id + "|" + cls
 
 
-def _partition_by_audience(snapshot) -> dict:
+def _partition_by_audience(snapshot, output: str) -> dict:
     """Group contributors into equivalence classes of effective audience.
 
     WHY PARTITION RATHER THAN INTERSECT. One row per region cannot express
-    the right access rule. Measured on region-east: fourteen contributors in
+    the right access rule. Each output partitions on its own inputs' slots
+    (see _output_inputs). Measured on region-east: fourteen contributors in
     three classes -- {ATL} x7, {BDR} x6, {ATL,BDR} x1 -- whose intersection is
     EMPTY, so the single composed row was releasable to nobody, the liaison
     included, despite the liaison being entitled to all fourteen.
@@ -1076,7 +1206,16 @@ def _partition_by_audience(snapshot) -> dict:
     """
     buckets: dict = {}
     for asset_id, state in snapshot:
-        buckets.setdefault(_class_key(_effective_audience(state)), []).append(
+        names = _output_inputs(state, output)
+        if not names and output != "fleet":
+            continue
+        slots = state.labels or {}
+        audience = None
+        for name in names:
+            part = _slot_audience(slots.get(name))
+            audience = part if audience is None else audience & part
+        # A fleet asset with no seen input is in the empty class.
+        buckets.setdefault(_class_key(audience or frozenset()), []).append(
             (asset_id, state))
     return buckets
 
