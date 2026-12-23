@@ -299,3 +299,92 @@ def test_a_drop_is_logged_under_its_fixed_word_and_nothing_of_the_asset(caplog):
         "aggregator: wear state dropped (sustainment_label_changed): "
         "1 components; 1 drops so far"]
     assert WORD.match(agg._WEAR_DROP_REASON)
+
+
+# ---- more cases around the drop ------------------------------------------
+
+def _wear_rows(rig):
+    """{kafka key: RegionWearTrends} over the wear rows of the last sweep."""
+    out = {}
+    for k, raw in rig.wear.sent:
+        m = wt_pb.RegionWearTrends()
+        m.ParseFromString(raw)
+        out[k] = m
+    return out
+
+
+def _held(msg):
+    """{component id: asset_count} of one wear row."""
+    return {c.component_id: c.asset_count for c in msg.components}
+
+
+def test_same_release_list_in_another_order_is_another_label_and_drops(caplog):
+    _reset()
+    agg._LABEL_POLICY = _policy(POLICY_A)
+    r = _Rig()
+    _sustainment(r.assets, "a1", {"c1": (5.0, "h")},
+                 _prov(_dims(release=["BDR", "CRD"]), "lk2:one"))
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        # The label is compared as written, so this drops although the
+        # audience is the same.
+        _sustainment(r.assets, "a1", {"c2": (6.0, "h")},
+                     _prov(_dims(release=["CRD", "BDR"]), "lk2:one"))
+    assert agg._WEAR_DROPPED == {"records": 1, "components": 1}
+    assert len(_lines(caplog, "wear state dropped")) == 1
+    assert set(r.assets["a1"].sustainment_wear) == {"c2"}
+
+
+def test_label_after_no_label_drops_the_wear(caplog):
+    _reset()
+    agg._LABEL_POLICY = _policy(POLICY_A)
+    r = _Rig()
+    bare = _prov(_dims())
+    bare.ClearField("label")
+    _sustainment(r.assets, "a1", {"c1": (5.0, "h")}, bare)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        _sustainment(r.assets, "a1", {"c2": (6.0, "h")},
+                     _prov(_dims(), "lk2:one"))
+    assert agg._WEAR_DROPPED == {"records": 1, "components": 1}
+    assert len(_lines(caplog, "wear state dropped")) == 1
+    assert set(r.assets["a1"].sustainment_wear) == {"c2"}
+
+
+def test_two_feeds_that_alternate_drop_at_every_record(caplog):
+    _reset()
+    agg._LABEL_POLICY = _policy(POLICY_A)
+    r = _Rig()
+    prov_a = _prov(_dims(), "lk2:a")
+    prov_b = _prov(_dims(release=["BDR"]), "lk2:b")
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        for comp, prov in (("c1", prov_a), ("c2", prov_b),
+                           ("c3", prov_a), ("c4", prov_b)):
+            _sustainment(r.assets, "a1", {comp: (5.0, "h")}, prov)
+    assert agg._WEAR_DROPPED == {"records": 3, "components": 3}
+    assert len(_lines(caplog, "wear state dropped")) == 3
+    assert set(r.assets["a1"].sustainment_wear) == {"c4"}
+    r.sweep()
+    rows = _wear_rows(r)
+    assert [_held(m) for m in rows.values()] == [{"c4": 1}]
+    assert _wear_releases(r) == [("ATL", "BDR")]
+
+
+def test_old_class_wear_row_is_retired_once_after_a_drop():
+    _reset()
+    agg._LABEL_POLICY = _policy(POLICY_A)
+    r = _Rig()
+    prov_a = _prov(_dims(), "lk2:a")
+    _sustainment(r.assets, "a1", {"c1": (5.0, "h")}, prov_a)
+    r.sweep()
+    (key_a, row_a), = _wear_rows(r).items()
+    assert _held(row_a) == {"c1": 1}
+    _sustainment(r.assets, "a1", {"c2": (6.0, "h")},
+                 _prov(_dims(release=["BDR"]), "lk2:b"))
+    r.sweep()
+    rows = _wear_rows(r)
+    assert len(rows) == 2 and key_a in rows
+    assert _held(rows[key_a]) == {}
+    assert rows[key_a].provenance.label.body == row_a.provenance.label.body
+    (key_b,) = [k for k in rows if k != key_a]
+    assert _held(rows[key_b]) == {"c2": 1}
+    r.sweep()
+    assert key_a not in _wear_rows(r)

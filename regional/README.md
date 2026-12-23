@@ -93,6 +93,28 @@ another. Each drop writes one line, `aggregator: wear state dropped
 drops since the process started, and no asset id. The count lives in the log
 line and in the process, like the count of rows not sent.
 
+A wear figure that has started again is not low wear. After a drop the
+asset's wear row holds only what arrived since the label changed, and nothing
+in the row says so; a reader can tell only from the aggregator's log line for
+the drop. The drop count is in that log line and in the process only: it
+restarts at zero with the process, nothing sends it anywhere, and no reader
+of it is built.
+
+A producer that alternates between two labels for one asset (or two feeds
+under two labels) causes a drop and a log line at every record, and the
+asset's wear never accumulates. A label written differently is a different
+label here: the comparison is of the label as written, so the same release
+list in another order drops wear too.
+
+In nation mode a change of label text drops wear as well, although nation
+mode builds its classes from the nation pair alone. That is on purpose: the
+stored entries outlive a switch of mode, and wear kept across a label change
+in nation mode would go out under the newer label's class after a later
+switch to label mode.
+
+An entry stored by an earlier version loses its wear at its first
+sustainment record after the upgrade, counted the same way.
+
 An entry written before each input kept its own label is withheld from each
 output, in both modes, under `earlier_entry_<input>`, until that input sends
 again. Logistics and sustainment records are repeated, so those entries clear
