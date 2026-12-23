@@ -214,8 +214,7 @@ async def _handle_fan_in_record(raw, region_id: str, assets_latest) -> None:
     try:
         env.ParseFromString(raw)
     except Exception as exc:
-        log.warning("aggregator(%s): bad envelope bytes (len=%d): %s",
-                    region_id, len(raw), exc)
+        _note_bad_envelope_bytes(region_id, len(raw), exc)
         return
     # Defensive cross-check: an envelope tagged with a different
     # region_id is a deployment-time-contract violation per
@@ -362,6 +361,7 @@ _bad_cm_json = 0
 _bad_cm_asset_ids = 0
 _envelopes_without_asset_id = 0
 _envelopes_for_other_region = 0
+_bad_envelope_bytes = 0
 
 
 def refused_nation_pairs() -> int:
@@ -405,6 +405,22 @@ def envelopes_for_other_region() -> int:
     region's region_id. Any payload; a CM record dropped here is not in the
     CM sum under `refused_nation_pairs()`."""
     return _envelopes_for_other_region
+
+
+def bad_envelope_bytes() -> int:
+    """How many fan-in records were dropped because their bytes did not parse
+    as an envelope. Nothing in them is read, so none is in the CM sum."""
+    return _bad_envelope_bytes
+
+
+def _note_bad_envelope_bytes(region_id: str, length: int, exc) -> None:
+    """Count and log fan-in bytes that did not parse. The exception's type
+    and the length only, never the bytes or the exception's text."""
+    global _bad_envelope_bytes
+    _bad_envelope_bytes += 1
+    log.warning("aggregator(%s): dropped fan-in record: its bytes did not "
+                "parse as an envelope: %s, %d bytes (dropped so far: %d)",
+                region_id, type(exc).__name__, length, _bad_envelope_bytes)
 
 
 def _note_envelope_for_other_region(region_id: str, tag: str) -> None:

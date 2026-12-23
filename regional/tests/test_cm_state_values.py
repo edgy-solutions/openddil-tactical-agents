@@ -250,6 +250,15 @@ def _counters():
             "bad_cm_asset_ids": agg.bad_cm_asset_ids()}
 
 
+def _all_counters():
+    """The CM counters and the envelope counters: a record counted in the CM
+    sum must not also be counted as a dropped envelope."""
+    return dict(_counters(),
+                envelopes_without_asset_id=agg.envelopes_without_asset_id(),
+                envelopes_for_other_region=agg.envelopes_for_other_region(),
+                bad_envelope_bytes=agg.bad_envelope_bytes())
+
+
 def test_the_counters_add_up_to_every_cm_record_dropped():
     """One record of each kind of fault, and two faults in one record: each
     record moves its own counter by one and no other, and the sum moves by
@@ -268,14 +277,14 @@ def test_the_counters_add_up_to_every_cm_record_dropped():
         (_envelope("{}", asset_id=""), "bad_cm_asset_ids"),
     ]
     for record, counter in cases:
-        before = _counters()
+        before = _all_counters()
         if isinstance(record, dict):
             _run(agg._apply_cm_state(record, table))
         elif isinstance(record, str):
             _dispatch(table, record)
         else:
             _run(agg._dispatch_envelope(record, table))
-        after = _counters()
+        after = _all_counters()
         expected = dict(before, **{counter: before[counter] + 1})
         assert after == expected, (record, counter)
     _unchanged(table["a1"])
@@ -357,3 +366,26 @@ def test_empty_and_unparseable_fan_in_bytes_dispatch_nothing(monkeypatch):
     _run(agg._handle_fan_in_record(b"", REGION, _table()))
     _run(agg._handle_fan_in_record(b"\xff\xff\xff", REGION, _table()))
     assert seen == []
+
+
+def test_fan_in_bytes_that_do_not_parse_are_counted_and_logged_by_length(
+        monkeypatch, caplog):
+    seen = []
+
+    async def fake_dispatch(env, table):
+        seen.append(env)
+
+    monkeypatch.setattr(agg, "_dispatch_envelope", fake_dispatch)
+    raw = b"\xff\xff\xff" + SECRET.encode()
+    before, others = agg.bad_envelope_bytes(), _all_counters()
+    with caplog.at_level("WARNING", logger=LOGGER):
+        _run(agg._handle_fan_in_record(raw, REGION, _table()))
+        _run(agg._handle_fan_in_record(b"", REGION, _table()))
+    assert seen == []
+    assert agg.bad_envelope_bytes() == before + 1
+    assert _all_counters() == dict(others, bad_envelope_bytes=before + 1)
+    lines = _warnings(caplog)
+    assert len(lines) == 1
+    assert "its bytes did not parse as an envelope" in lines[0]
+    assert ", %d bytes (dropped so far: %d)" % (len(raw), before + 1) in lines[0]
+    assert SECRET not in lines[0]
