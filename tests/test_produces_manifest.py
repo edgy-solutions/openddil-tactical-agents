@@ -238,7 +238,21 @@ _HELPER = "_send_row"
 def _helper_caller_topics(src):
     """({topic string}, {note}) for the shared send helper in `src`: the
     topics its callers can pass, followed back through parameters to the
-    `<name> = app.topic(...)` that bound them, and the notes on its send."""
+    `<name> = app.topic(...)` that bound them, and the notes on its send.
+
+    What it cannot see:
+    - a caller in another file (only `src` is read);
+    - a call through an attribute, `x._send_row(...)`;
+    - a table of functions built any other way than a tuple or list assigned
+      to one name and walked by a plain `for` (a dict, a comprehension,
+      appended rows, `enumerate(...)` or a slice, a function under an
+      attribute, a table in another function or at module level);
+    - the loop's topic name reassigned inside the loop before the call.
+    A missed table is loud (the check raises) when the function has no other
+    caller, and silent only when another caller of the same function is
+    found. The reassigned name is always silent: the table's element is used.
+    A missed attribute call of the helper itself is loud only while no plain
+    call of it exists."""
     tree = ast.parse(src)
     _parents(tree)
     lines = src.splitlines()
@@ -270,6 +284,34 @@ def _helper_caller_topics(src):
                 raise AssertionError(f"line {node.lineno}: topic name is not a constant")
         return None
 
+    def table_calls(fn):
+        """Calls of `fn` made through a table: `ROWS = ((..., fn, ...), ...)`
+        and `for a, b, c in ROWS: ... b(..., x=c)`. Yields (call, {loop
+        name: that name's element in fn's row})."""
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and isinstance(node.value, (ast.Tuple, ast.List))):
+                continue
+            rows = [r for r in node.value.elts if isinstance(r, ast.Tuple)
+                    and any(isinstance(e, ast.Name) and e.id == fn.name for e in r.elts)]
+            for row in rows:
+                at = next(i for i, e in enumerate(row.elts)
+                          if isinstance(e, ast.Name) and e.id == fn.name)
+                for loop in ast.walk(tree):
+                    if not (isinstance(loop, ast.For) and isinstance(loop.iter, ast.Name)
+                            and loop.iter.id == node.targets[0].id
+                            and isinstance(loop.target, ast.Tuple)
+                            and len(loop.target.elts) == len(row.elts)
+                            and all(isinstance(t, ast.Name) for t in loop.target.elts)):
+                        continue
+                    alias = loop.target.elts[at].id
+                    row_of = {t.id: e for t, e in zip(loop.target.elts, row.elts)}
+                    for call in ast.walk(loop):
+                        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                                and call.func.id == alias):
+                            yield call, row_of
+
     def topics(name, fn, where, seen=()):
         if fn is None:
             raise AssertionError(f"line {where}: {name!r} is not bound to an app.topic(...)")
@@ -282,10 +324,10 @@ def _helper_caller_topics(src):
         if (fn.name, name) in seen:
             return set()
         found, calls = set(), 0
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id == fn.name):
-                continue
+        direct = [(n, {}) for n in ast.walk(tree)
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                  and n.func.id == fn.name]
+        for node, row_of in direct + list(table_calls(fn)):
             calls += 1
             kw = {k.arg: k.value for k in node.keywords}
             if name in kw:
@@ -294,6 +336,8 @@ def _helper_caller_topics(src):
                 value = node.args[pos.index(name)]
             else:
                 raise AssertionError(f"line {node.lineno}: {fn.name}() is called without {name!r}")
+            if isinstance(value, ast.Name) and value.id in row_of:
+                value = row_of[value.id]  # the loop's name stands for this row's element
             if not isinstance(value, ast.Name):
                 raise AssertionError(f"line {node.lineno}: {name!r} of {fn.name}() is not a plain name")
             found |= topics(value.id, _enclosing_fn(node), node.lineno, seen + ((fn.name, name),))
@@ -332,7 +376,20 @@ def test_the_caller_check_sees_a_missing_note_and_an_unbound_topic():
     assert src.count(note) == 1
     passed, notes = _helper_caller_topics(src.replace(note, ""))
     assert passed - notes == {"region-wear-trends"}
-    call = "await _send_row(out_wear_trends,"
+    row = '("wear", _emit_wear, out_wear_trends),'
+    assert src.count(row) == 1
+    with pytest.raises(AssertionError, match="not bound to an app.topic"):
+        _helper_caller_topics(src.replace(row, '("wear", _emit_wear, some_other_topic),'))
+    # a row of the table that hands the wear function the fleet topic
+    passed, notes = _helper_caller_topics(
+        src.replace(row, '("wear", _emit_wear, out_fleet_summary),'))
+    assert notes - passed == {"region-wear-trends"}
+
+
+def test_a_direct_caller_that_passes_an_unbound_name_is_refused():
+    src = (ROOT / "regional" / "aggregator_app.py").read_text(encoding="utf-8")
+    call = 'await _send_row(out, region_id=region_id, stream="wear",'
     assert src.count(call) == 1
     with pytest.raises(AssertionError, match="not bound to an app.topic"):
-        _helper_caller_topics(src.replace(call, "await _send_row(some_other_topic,"))
+        _helper_caller_topics(src.replace(
+            call, 'await _send_row(some_other_topic, region_id=region_id, stream="wear",'))

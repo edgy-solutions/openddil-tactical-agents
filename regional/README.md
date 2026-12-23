@@ -71,6 +71,90 @@ follow-up #11 in `openddil-demo/tests/hero_scenario_v3/README.md`.
 | `REGIONAL_HEARTBEAT_INTERVAL_S` | no | `30` | aggregator emit cadence |
 | `REGIONAL_TOP_FACTORS_N` | no | `10` | top-N selection for `region-top-factors` in nation mode; a label class row carries every factor's count, one entry per distinct factor id in its assets' latest statuses, with no cap (the ids are free text from the edges; there is no catalogue to bound them) |
 
+## Which labels class an asset
+
+Each output classes an asset by the labels of the inputs that output reads,
+and an asset can sit in a different class in each output. The fleet row reads
+the operational claim alone once the asset has a terminal status, and the
+logistics and CM records before that; the factors row reads logistics; the
+wear row reads sustainment. Each input keeps its own label (and nation pair)
+from its latest record. Where the fleet row reads two inputs it uses the
+high-water of the logistics and CM labels. An input sent without a label
+withholds the asset from the outputs that read it, and the withheld count is
+logged with the output and the reason, never with asset ids.
+
+Wear: the wear row holds only what arrived under the sustainment input's
+current label. When a sustainment record arrives under a different label or
+nation pair (or with none), the wear kept for that asset is dropped and
+counted, and the wear row for that asset starts again from that record and
+the ones that follow. Wear that arrived under one label never goes out under
+another. Each drop writes one line, `aggregator: wear state dropped
+(sustainment_label_changed)`, with the number of components dropped and the
+drops since the process started, and no asset id. The count lives in the log
+line and in the process, like the count of rows not sent.
+
+A wear figure that has started again is not low wear. After a drop the
+asset's wear row holds only what arrived since the label changed, and nothing
+in the row says so; a reader can tell only from the aggregator's log line for
+the drop. The drop count is in that log line and in the process only: it
+restarts at zero with the process, nothing sends it anywhere, and no reader
+of it is built.
+
+A producer that alternates between two labels for one asset (or two feeds
+under two labels) causes a drop and a log line at every record from the
+second one on (the first record of an asset has nothing stored to compare
+with, and a record that finds no wear held drops nothing), and the asset's
+wear never accumulates. A label written differently is a different label
+here: the comparison is of the label as written, so the same release list in
+another order drops wear too. That is a cost: a producer that sends the same
+release list in another order changes the label, and the asset's wear is
+dropped and counted although the class is the same.
+
+What a reader of the old class sees when wear moves to another label: the old
+class's wear row goes out once, empty (the retirement row), and after that the
+class is forgotten, so nothing more is sent for it.
+
+In nation mode a change of label text drops wear as well, although nation
+mode builds its classes from the nation pair alone. That is on purpose: the
+stored entries outlive a switch of mode, and wear kept across a label change
+in nation mode would go out under the newer label's class after a later
+switch to label mode.
+
+An entry stored by an earlier version loses its wear at its first
+sustainment record after the upgrade, counted the same way.
+
+An entry written before each input kept its own label is withheld from each
+output, in both modes, under `earlier_entry_<input>`, until that input sends
+again. Logistics and sustainment records are repeated, so those entries clear
+by themselves. A claim is sent when a status changes, so an asset with a
+terminal status can stay withheld from the fleet row until a new claim for it
+arrives, which may be never. A maintenance status record is written when a
+maintenance event arrives for the asset, so an asset that had a maintenance
+status before the change stays withheld from the fleet row until its next
+maintenance event.
+
+The ordinary withheld line (`<output> withheld N (reasons)`) is written each
+sweep for each output that has something to report. The earlier-entry line
+(`<output> withheld N written before per-input labels (...)`) is written only
+when that output's earlier-entry count changes, and a line saying the output
+holds no such entry any more is written when the count returns to zero.
+
+The reason words a withheld count can carry:
+
+- `input_unlabelled_<input>`: the input's latest record carried no usable
+  label (label mode).
+- `earlier_entry_<input>`: the entry was written before per-input labels.
+- `no_input`: a fleet asset with no data from any input it reads (label
+  mode; in nation mode such an asset is counted in the class released to
+  nobody).
+- `other_policy`: the label was declared under another policy.
+- `label_body_not_admissible`: the label body does not validate.
+- `high_water_failed`: the logistics and CM labels could not be combined.
+- `class_key_<reason>`: the class of labels got no key.
+- the label library's own words when a label cannot be placed in a class,
+  for example `dimension_missing` (two inputs whose labels have different
+  authors).
+
 ## A rollup row larger than the producer or the broker takes
 
 A label class row has no cap on its entries, so its size has none either.

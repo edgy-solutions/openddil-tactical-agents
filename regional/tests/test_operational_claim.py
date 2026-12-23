@@ -11,7 +11,7 @@ Covers both halves of the pipeline named in SPEC-rollup.md step 4:
       operational_claim directly, no Kafka/Faust runtime).
   (d) destroyed -> removed moves the count.
 
-No Kafka, no Faust runtime, no Postgres. `_apply_*` and `_emit_class` in
+No Kafka, no Faust runtime, no Postgres. `_apply_*` and `_emit_fleet` in
 aggregator_app are plain async functions over a dict-like Table; a
 Faust Table's only behavior those functions rely on is "missing key
 returns a fresh default", which _FakeTable below reproduces without an
@@ -92,9 +92,9 @@ def test_destroyed_asset_counts_as_destroyed_not_a_bucket():
     out_fs, out_tf, out_wt = _FakeOutTopic(), _FakeOutTopic(), _FakeOutTopic()
     from google.protobuf.timestamp_pb2 import Timestamp
     now_ts = Timestamp()
-    _run(agg._emit_class(
-        region_id="region-east", cls="", snapshot=list(table.items()), now_ts=now_ts,
-        out_fleet_summary=out_fs, out_top_factors=out_tf, out_wear_trends=out_wt,
+    _run(agg._emit_fleet(
+        region_id="region-east", cls="", members=list(table.items()), now_ts=now_ts,
+        out=out_fs,
     ))
     assert len(out_fs.sent) == 1
     fs_msg = inp_pb.RegionalAggregatorInput.__module__  # noqa: F841 (import sanity only)
@@ -130,9 +130,9 @@ def test_sticky_destroyed_survives_later_logistics_update():
     from google.protobuf.timestamp_pb2 import Timestamp
     out_fs, out_tf, out_wt = _FakeOutTopic(), _FakeOutTopic(), _FakeOutTopic()
     now_ts = Timestamp()
-    _run(agg._emit_class(
-        region_id="region-east", cls="", snapshot=list(table.items()), now_ts=now_ts,
-        out_fleet_summary=out_fs, out_top_factors=out_tf, out_wear_trends=out_wt,
+    _run(agg._emit_fleet(
+        region_id="region-east", cls="", members=list(table.items()), now_ts=now_ts,
+        out=out_fs,
     ))
     from openddil.regional.v1 import region_fleet_summary_pb2 as fs_pb
     msg = fs_pb.RegionFleetSummary()
@@ -232,9 +232,9 @@ def test_later_terminal_claim_overwrites_destroyed_to_removed():
     from google.protobuf.timestamp_pb2 import Timestamp
     out_fs, out_tf, out_wt = _FakeOutTopic(), _FakeOutTopic(), _FakeOutTopic()
     now_ts = Timestamp()
-    _run(agg._emit_class(
-        region_id="region-east", cls="", snapshot=list(table.items()), now_ts=now_ts,
-        out_fleet_summary=out_fs, out_top_factors=out_tf, out_wear_trends=out_wt,
+    _run(agg._emit_fleet(
+        region_id="region-east", cls="", members=list(table.items()), now_ts=now_ts,
+        out=out_fs,
     ))
     from openddil.regional.v1 import region_fleet_summary_pb2 as fs_pb
     msg = fs_pb.RegionFleetSummary()
@@ -363,10 +363,9 @@ def test_aggregator_appearance_revives_deactivated():
     from google.protobuf.timestamp_pb2 import Timestamp
     from openddil.regional.v1 import region_fleet_summary_pb2 as fs_pb
     out_fs, out_tf, out_wt = _FakeOutTopic(), _FakeOutTopic(), _FakeOutTopic()
-    _run(agg._emit_class(
-        region_id="region-east", cls="", snapshot=list(table.items()),
-        now_ts=Timestamp(),
-        out_fleet_summary=out_fs, out_top_factors=out_tf, out_wear_trends=out_wt,
+    _run(agg._emit_fleet(
+        region_id="region-east", cls="", members=list(table.items()),
+        now_ts=Timestamp(), out=out_fs,
     ))
     msg = fs_pb.RegionFleetSummary()
     msg.ParseFromString(out_fs.sent[0][1])
