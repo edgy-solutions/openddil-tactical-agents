@@ -32,7 +32,9 @@ from openddil_labels import lk2 as lib_lk2  # noqa: E402
 from openddil_labels import rollup as lib_rollup  # noqa: E402
 from openddil_labels.lk2 import compile_label  # noqa: E402
 from tests._slots import INPUTS, fill_slots  # noqa: E402
-from tests.test_outputs_by_input_label import _asset, _put  # noqa: E402
+from tests.test_outputs_by_input_label import (  # noqa: E402
+    _apply_cm, _asset, _cm_label, _cm_payload, _put,
+)
 from tests.test_region_label_classes import (  # noqa: E402
     POLICY_A, POLICY_B, REGION, _dims, _policy,
 )
@@ -604,3 +606,30 @@ def test_a_rollup_never_tallied_gets_no_zero_when_another_one_was():
     assert dict(m.withheld_by_reason) == {}
     assert m.withheld_total == 0
     assert m.rollup == tally_pb.RegionRollup.Value("REGION_ROLLUP_FLEET_SUMMARY")
+
+
+# 19
+def test_a_cm_record_without_a_label_is_withheld_and_counted_in_once_labelled():
+    """A maintenance status record written before its writer carried labels
+    has none: the asset is out of the fleet row and in the fleet tally. Its
+    next record, with a label, puts it in the row and the tally goes to zero."""
+    r = _Rig()
+    r.assets["a1"] = _classed()
+    _apply_cm(r.assets, _cm_payload())
+    r.sweep()
+    assert not r.fleet.sent
+    assert r.factors.sent and r.wear.sent
+    first = r.tallies()
+    assert dict(first[KEYS[0]].withheld_by_reason) == {"input_unlabelled_cm": 1}
+    assert first[KEYS[0]].withheld_total == 1
+    assert first[KEYS[1]].withheld_total == 0 and first[KEYS[2]].withheld_total == 0
+    # The asset's next maintenance status record carries a label.
+    _apply_cm(r.assets, _cm_payload(label=_cm_label(_dims())))
+    r.sweep()
+    [(_key, raw)] = r.fleet.sent
+    row = fs_pb.RegionFleetSummary()
+    row.ParseFromString(raw)
+    assert row.asset_count == 1
+    second = r.tallies()
+    assert dict(second[KEYS[0]].withheld_by_reason) == {}
+    assert second[KEYS[0]].withheld_total == 0

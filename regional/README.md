@@ -134,6 +134,20 @@ maintenance event arrives for the asset, so an asset that had a maintenance
 status before the change stays withheld from the fleet row until its next
 maintenance event.
 
+A maintenance status record that `cm-service` wrote before it put a label on
+its records carries none, and nothing rewrites it. In label mode an asset
+whose latest maintenance status record has no label, and which has no
+terminal status, is left out of the fleet row and counted under
+`input_unlabelled_cm`. It is counted in again at the first sweep after a
+maintenance status record with a usable label arrives for it, which takes a
+new maintenance event for that asset, or once it has a terminal status (the
+fleet row then reads the claim alone). The factors and wear rows do not read
+that record and are not affected. So `cm-service` has to be writing labels
+before label mode is switched on here; an asset whose last maintenance event
+is older than that stays out of the fleet row until its next one. The count
+shows in the sweep's withheld line for `fleet` and in the fleet rollup's
+withheld tally (see "The withheld tally"); no class row carries it.
+
 The ordinary withheld line (`<output> withheld N (reasons)`) is written each
 sweep for each output that has something to report. The earlier-entry line
 (`<output> withheld N written before per-input labels (...)`) is written only
