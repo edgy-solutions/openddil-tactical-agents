@@ -98,3 +98,5 @@ and compare `hours_in_service` before and after — rather than reading a lag
 number. A lag is a fact about a consumer group's offsets; table recovery is
 a fact about a table. They are different facts and only one of them answers
 the question.
+
+SBOMs: each CI run produces CycloneDX JSON SBOMs, attached as workflow artifacts on the run's summary page. Every published image has one named `sbom-<image>.cdx.json`, and the `sbom-source` job in `sbom.yml` produces `sbom-source.cdx.json` for the source tree.

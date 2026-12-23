@@ -75,12 +75,55 @@ jobs:
           echo "tags=$T" >> "$GITHUB_OUTPUT"
 
       - name: Build faust-edge
+        id: build
         uses: docker/build-push-action@v4
         with:
           context: ./edge
           file: ./edge/Dockerfile
           push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          load: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           tags: ${{ steps.tags.outputs.tags }}
+
+      # The pushed digest when this run pushed; otherwise the image the build
+      # step loaded into the local daemon.
+      - name: Pick SBOM image reference for faust-edge
+        id: sbomref
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          first="${TAGS%%,*}"
+          if docker image inspect "$first" > /dev/null 2>&1; then
+            echo "image=$first" >> "$GITHUB_OUTPUT"
+          elif [ -n "$DIGEST" ]; then
+            echo "image=${first%:*}@$DIGEST" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::no image to scan: nothing was loaded and no digest was pushed"
+            exit 1
+          fi
+
+      - name: Generate CycloneDX SBOM for faust-edge
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ steps.sbomref.outputs.image }}
+          format: cyclonedx-json
+          output-file: sbom-faust-edge.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Check SBOM for faust-edge is valid CycloneDX
+        run: |
+          f=sbom-faust-edge.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
+
+      - name: Upload SBOM for faust-edge
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-faust-edge.cdx.json
+          path: sbom-faust-edge.cdx.json
 
   # Legacy Faust detector (separate codepath from the Hero faust_edge agent
   # above). Kept building while consumers exist; not referenced by the demo
@@ -125,13 +168,56 @@ jobs:
           echo "tags=$T" >> "$GITHUB_OUTPUT"
 
       - name: Build edge-faust-detector
+        id: build
         uses: docker/build-push-action@v4
         with:
           context: .
           file: ./edge/faust/Dockerfile
           push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          load: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           tags: ${{ steps.tags.outputs.tags }}
           target: production
+
+      # The pushed digest when this run pushed; otherwise the image the build
+      # step loaded into the local daemon.
+      - name: Pick SBOM image reference for edge-faust-detector
+        id: sbomref
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          first="${TAGS%%,*}"
+          if docker image inspect "$first" > /dev/null 2>&1; then
+            echo "image=$first" >> "$GITHUB_OUTPUT"
+          elif [ -n "$DIGEST" ]; then
+            echo "image=${first%:*}@$DIGEST" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::no image to scan: nothing was loaded and no digest was pushed"
+            exit 1
+          fi
+
+      - name: Generate CycloneDX SBOM for edge-faust-detector
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ steps.sbomref.outputs.image }}
+          format: cyclonedx-json
+          output-file: sbom-edge-faust-detector.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Check SBOM for edge-faust-detector is valid CycloneDX
+        run: |
+          f=sbom-edge-faust-detector.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
+
+      - name: Upload SBOM for edge-faust-detector
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-edge-faust-detector.cdx.json
+          path: sbom-edge-faust-detector.cdx.json
 
   # Legacy Restate detector. Same situation as above.
   build-edge-restate-detector:
@@ -174,13 +260,56 @@ jobs:
           echo "tags=$T" >> "$GITHUB_OUTPUT"
 
       - name: Build edge-restate-detector
+        id: build
         uses: docker/build-push-action@v4
         with:
           context: .
           file: ./edge/restate/Dockerfile
           push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          load: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           tags: ${{ steps.tags.outputs.tags }}
           target: production
+
+      # The pushed digest when this run pushed; otherwise the image the build
+      # step loaded into the local daemon.
+      - name: Pick SBOM image reference for edge-restate-detector
+        id: sbomref
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          first="${TAGS%%,*}"
+          if docker image inspect "$first" > /dev/null 2>&1; then
+            echo "image=$first" >> "$GITHUB_OUTPUT"
+          elif [ -n "$DIGEST" ]; then
+            echo "image=${first%:*}@$DIGEST" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::no image to scan: nothing was loaded and no digest was pushed"
+            exit 1
+          fi
+
+      - name: Generate CycloneDX SBOM for edge-restate-detector
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ steps.sbomref.outputs.image }}
+          format: cyclonedx-json
+          output-file: sbom-edge-restate-detector.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Check SBOM for edge-restate-detector is valid CycloneDX
+        run: |
+          f=sbom-edge-restate-detector.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
+
+      - name: Upload SBOM for edge-restate-detector
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-edge-restate-detector.cdx.json
+          path: sbom-edge-restate-detector.cdx.json
 
   # Hub-side Restate projector referenced by openddil-demo/docker-compose.yml
   # as `image: ghcr.io/edgy-solutions/openddil/hub-restate-projector:latest`.
@@ -224,13 +353,56 @@ jobs:
           echo "tags=$T" >> "$GITHUB_OUTPUT"
 
       - name: Build hub-restate-projector
+        id: build
         uses: docker/build-push-action@v4
         with:
           context: .
           file: ./hub/projector/Dockerfile
           push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          load: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           tags: ${{ steps.tags.outputs.tags }}
           target: production
+
+      # The pushed digest when this run pushed; otherwise the image the build
+      # step loaded into the local daemon.
+      - name: Pick SBOM image reference for hub-restate-projector
+        id: sbomref
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          first="${TAGS%%,*}"
+          if docker image inspect "$first" > /dev/null 2>&1; then
+            echo "image=$first" >> "$GITHUB_OUTPUT"
+          elif [ -n "$DIGEST" ]; then
+            echo "image=${first%:*}@$DIGEST" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::no image to scan: nothing was loaded and no digest was pushed"
+            exit 1
+          fi
+
+      - name: Generate CycloneDX SBOM for hub-restate-projector
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ steps.sbomref.outputs.image }}
+          format: cyclonedx-json
+          output-file: sbom-hub-restate-projector.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Check SBOM for hub-restate-projector is valid CycloneDX
+        run: |
+          f=sbom-hub-restate-projector.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
+
+      - name: Upload SBOM for hub-restate-projector
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-hub-restate-projector.cdx.json
+          path: sbom-hub-restate-projector.cdx.json
 
   # Regional aggregator (Phase 6b) referenced by openddil-demo/
   # docker-compose.yml as `image: ghcr.io/edgy-solutions/openddil/
@@ -279,9 +451,52 @@ jobs:
           echo "tags=$T" >> "$GITHUB_OUTPUT"
 
       - name: Build faust-regional
+        id: build
         uses: docker/build-push-action@v4
         with:
           context: ./regional
           file: ./regional/Dockerfile
           push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          load: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           tags: ${{ steps.tags.outputs.tags }}
+
+      # The pushed digest when this run pushed; otherwise the image the build
+      # step loaded into the local daemon.
+      - name: Pick SBOM image reference for faust-regional
+        id: sbomref
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          first="${TAGS%%,*}"
+          if docker image inspect "$first" > /dev/null 2>&1; then
+            echo "image=$first" >> "$GITHUB_OUTPUT"
+          elif [ -n "$DIGEST" ]; then
+            echo "image=${first%:*}@$DIGEST" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::no image to scan: nothing was loaded and no digest was pushed"
+            exit 1
+          fi
+
+      - name: Generate CycloneDX SBOM for faust-regional
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ steps.sbomref.outputs.image }}
+          format: cyclonedx-json
+          output-file: sbom-faust-regional.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Check SBOM for faust-regional is valid CycloneDX
+        run: |
+          f=sbom-faust-regional.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
+
+      - name: Upload SBOM for faust-regional
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-faust-regional.cdx.json
+          path: sbom-faust-regional.cdx.json
