@@ -234,3 +234,71 @@ def test_label_without_a_nation_is_not_carried_and_no_nation_is_invented(src):
     assert o.provenance.originator_nation == ""
     for n in LABEL_FIELDS:
         assert not _is_set(o.provenance, pb.Provenance.DESCRIPTOR.fields_by_name[n]), n
+
+
+def _stripped_pb():
+    """Message classes built from the real generated descriptors with
+    `Provenance.label` removed, in a fresh pool: a proto generated before the
+    label field existed. Every other field is left as it is."""
+    from types import SimpleNamespace
+
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+    protos: dict[str, descriptor_pb2.FileDescriptorProto] = {}
+    order: list[str] = []
+
+    def visit(fd):
+        if fd.name in protos:
+            return
+        for dep in fd.dependencies:
+            visit(dep)
+        p = descriptor_pb2.FileDescriptorProto()
+        fd.CopyToProto(p)
+        protos[fd.name] = p
+        order.append(fd.name)
+
+    visit(pb.DESCRIPTOR)
+    prov = next(m for m in protos[pb.DESCRIPTOR.name].message_type
+                if m.name == "Provenance")
+    kept = [f for f in prov.field if f.name != "label"]
+    assert len(kept) == len(prov.field) - 1
+    del prov.field[:]
+    prov.field.extend(kept)
+
+    pool = descriptor_pool.DescriptorPool()
+    for name in order:
+        pool.Add(protos[name])
+    ns = SimpleNamespace()
+    for name in ("EntityTelemetryEvent", "Provenance", "SustainmentMetrics"):
+        desc = pool.FindMessageTypeByName(f"{pb.DESCRIPTOR.package}.{name}")
+        setattr(ns, name, message_factory.GetMessageClass(desc))
+    assert "label" not in ns.Provenance.DESCRIPTOR.fields_by_name
+    # Enum values the hop names as `pb.<NAME>` come from the real module.
+    for k, v in vars(pb).items():
+        if k.isupper() and isinstance(v, int):
+            setattr(ns, k, v)
+    return ns
+
+
+def test_label_fields_stay_off_when_the_proto_has_no_label(monkeypatch):
+    """The `_HAS_LABEL and` part of the label gate in build_event: with a
+    proto that has no `Provenance.label`, `HasField("label")` raises
+    ValueError, so the flag has to short-circuit it. The flag-off tests that
+    only patch `_HAS_LABEL` cannot see this, since the real message still has
+    the field."""
+    spb = _stripped_pb()
+    monkeypatch.setattr(outputs, "pb", spb)
+    monkeypatch.setattr(outputs, "_HAS_LABEL", False)
+    e = spb.EntityTelemetryEvent()
+    e.asset.asset_id = "a-1"
+    e.provenance.originator_nation = "NATION-A"
+    e.provenance.releasable_to.append("NATION-B")
+    e.provenance.label_source = "src"
+    e.provenance.label_declaration_id = "decl-1"
+    e.provenance.label_declared_under = "policy-1"
+    o = outputs.build_event(e, spb.SustainmentMetrics(), OUT, **ARGS)
+    assert o.provenance.originator_nation == "NATION-A"
+    assert list(o.provenance.releasable_to) == ["NATION-B"]
+    assert o.provenance.label_source == ""
+    assert o.provenance.label_declaration_id == ""
+    assert o.provenance.label_declared_under == ""
