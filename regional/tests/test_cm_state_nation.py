@@ -120,32 +120,74 @@ def test_a_nation_that_is_not_a_string_is_ignored():
         assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
 
 
-def test_release_items_that_are_not_strings_are_made_strings():
-    st = _apply(_FakeTable(), originator_nation="GBR", releasable_to=["USA", 5, None])
-    assert st.releasable_to == ["USA", "5", "None"]
+def test_release_items_that_are_not_strings_refuse_the_pair():
+    st = _apply(_table(), originator_nation="GBR", releasable_to=["USA", 5, None])
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
 
 
-def test_known_gap_release_that_is_a_string_is_split_into_characters():
-    # KNOWN GAP: a releasable_to that is a string, not a list, should be
-    # ignored (or refused), not turned into one "nation" per character.
-    # Today "USA" becomes ["U", "S", "A"].
-    st = _apply(_FakeTable(), originator_nation="GBR", releasable_to="USA")
-    assert st.releasable_to == ["U", "S", "A"]
+def test_release_that_is_a_string_is_not_split_into_characters():
+    st = _apply(_table(), originator_nation="GBR", releasable_to="USA")
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
 
 
-def test_known_gap_release_that_is_a_number_raises_out_of_the_reader():
-    # KNOWN GAP: a releasable_to that is a number should not raise out of the
-    # reader (the nation was already set on the state when it does, and the
-    # row is not written back). Today it is a TypeError.
-    t = _FakeTable()
-    with pytest.raises(TypeError):
-        _apply(t, originator_nation="GBR", releasable_to=5)
-    assert "a1" not in t
+def test_release_that_is_a_number_does_not_raise_and_writes_the_row_back():
+    t = _table()
+    st = _apply(t, originator_nation="GBR", releasable_to=5)
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+    assert st.cm_overall_status == 2
 
 
-def test_release_that_is_an_object_gives_its_keys():
-    st = _apply(_FakeTable(), originator_nation="GBR", releasable_to={"USA": 1})
-    assert st.releasable_to == ["USA"]
+def test_release_that_is_an_object_is_not_read_as_its_keys():
+    st = _apply(_table(), originator_nation="GBR", releasable_to={"USA": 1})
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+
+
+# --- a bad releasable_to refuses the whole pair ---------------------------------------------
+BAD_RELEASES = {
+    "string": "USA",
+    "number": 5,
+    "bool": True,
+    "object": {"USA": 1},
+    "list_with_non_string": ["USA", 5],
+    "list_with_null": ["USA", None],
+}
+
+
+@pytest.mark.parametrize("bad", list(BAD_RELEASES.values()), ids=list(BAD_RELEASES))
+def test_bad_release_leaves_the_whole_pair_and_counts_once(bad):
+    before = agg.refused_nation_pairs()
+    st = _apply(_table(), originator_nation="GBR", releasable_to=bad)
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+    assert (st.cm_overall_status, st.cm_lifecycle) == (2, 3)
+    assert st.last_updated_ns > 0
+    assert agg.refused_nation_pairs() == before + 1
+
+
+def test_bad_release_on_the_older_provenance_shape_is_refused_too():
+    before = agg.refused_nation_pairs()
+    st = _apply(_table(), provenance={"originator_nation": "GBR", "releasable_to": "USA"})
+    assert (st.originator_nation, st.releasable_to) == ("FRA", ["USA"])
+    assert agg.refused_nation_pairs() == before + 1
+
+
+def test_null_release_is_read_as_empty_and_not_counted():
+    before = agg.refused_nation_pairs()
+    st = _apply(_table(), originator_nation="GBR", releasable_to=None)
+    assert (st.originator_nation, st.releasable_to) == ("GBR", [])
+    assert agg.refused_nation_pairs() == before
+
+
+def test_refusal_log_carries_the_shape_and_not_the_value(caplog):
+    secret = "ZQXJ-RELEASE-7731"
+    with caplog.at_level("WARNING", logger="faust_regional.aggregator"):
+        _apply(_table(), originator_nation="GBR", releasable_to=[secret, 5, None])
+        _apply(_table(), originator_nation="GBR", releasable_to=secret)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert len(caplog.records) == 2
+    assert "a1" in text and "list" in text and "int" in text and "NoneType" in text
+    assert "str" in text
+    assert secret not in text and "ZQXJ" not in text
+    assert str(agg.refused_nation_pairs()) in text
 
 
 # The record cm-service publishes on asset-cm-state is dataclasses.asdict of its

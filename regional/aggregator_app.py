@@ -340,6 +340,26 @@ async def _apply_operational_claim(env, assets_latest) -> None:
     assets_latest[asset_id] = state
 
 
+_refused_nation_pairs = 0
+
+
+def refused_nation_pairs() -> int:
+    """How many nation pairs `_apply_cm_state` has refused since start."""
+    return _refused_nation_pairs
+
+
+def _note_refused_pair(asset_id: str, release) -> None:
+    """Count and log a refused pair. Shape only: never the value or an item."""
+    global _refused_nation_pairs
+    _refused_nation_pairs += 1
+    shape = type(release).__name__
+    if isinstance(release, list):
+        shape += " with non-string items of type " + ",".join(sorted(
+            {type(x).__name__ for x in release if not isinstance(x, str)}))
+    log.warning("aggregator: refused nation pair for asset %s: releasable_to "
+                "is %s (refused so far: %d)", asset_id, shape, _refused_nation_pairs)
+
+
 async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
     asset_id = envelope_json.get("asset_id") or ""
     if not asset_id:
@@ -353,14 +373,24 @@ async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
     # `provenance` is an older shape, read only when neither key is there.
     # An unlabelled row sends "" and [] (never null), so only a non-empty
     # nation labels the row. For a labelled row `[]` is a real value
-    # (released to no other nation) and replaces the earlier list.
+    # (released to no other nation) and replaces the earlier list. The pair
+    # is all or nothing: a releasable_to that is not a list of strings (a
+    # string, number, bool, object, or a list holding a non-string) refuses
+    # the whole pair, leaves both earlier fields alone, and is counted and
+    # logged by shape only. A missing or null releasable_to reads as [].
     pair = envelope_json
     if "originator_nation" not in pair and "releasable_to" not in pair:
         pair = envelope_json.get("provenance") or {}
     nation = pair.get("originator_nation")
     if isinstance(nation, str) and nation:
-        state.originator_nation = nation
-        state.releasable_to = [str(x) for x in (pair.get("releasable_to") or [])]
+        release = pair.get("releasable_to")
+        if release is None:
+            release = []
+        if isinstance(release, list) and all(isinstance(x, str) for x in release):
+            state.originator_nation = nation
+            state.releasable_to = list(release)
+        else:
+            _note_refused_pair(asset_id, release)
     assets_latest[asset_id] = state
 
 
