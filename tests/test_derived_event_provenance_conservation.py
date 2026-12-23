@@ -57,10 +57,13 @@ OWNED = set(OWNED_CHECKS)
 RESET_ON_PURPOSE = {"source_sequence"}
 
 # Fields the hop drops today and does not own (found by running this file).
-KNOWN_DROPPED = {
-    "label_source",
-    "label_declaration_id",
-    "label_declared_under",
+KNOWN_DROPPED: set[str] = set()
+
+# Fields the hop does not carry because a derived event is a new message.
+NOT_CARRIED_BY_DESIGN = {
+    # openddil-contracts proto/openddil/telemetry/v1/telemetry.proto,
+    # Provenance.relay_chain: the chain is the message's own path, stamped by
+    # each relay; a derived event is a new message built at its producer.
     "relay_chain",
 }
 
@@ -172,13 +175,15 @@ def test_filler_refuses_an_unknown_field_type():
 
 def test_owned_and_dropped_sets_are_disjoint_and_real():
     assert not (OWNED & KNOWN_DROPPED)
+    assert not (OWNED & NOT_CARRIED_BY_DESIGN)
+    assert not (KNOWN_DROPPED & NOT_CARRIED_BY_DESIGN)
     assert RESET_ON_PURPOSE <= OWNED
-    assert sorted((OWNED | KNOWN_DROPPED) - set(NAMES)) == []
+    assert sorted((OWNED | KNOWN_DROPPED | NOT_CARRIED_BY_DESIGN) - set(NAMES)) == []
 
 
 @pytest.mark.parametrize("name", NAMES, ids=NAMES)
 def test_provenance_field_is_conserved(name, src, out):
-    if name in OWNED or name in KNOWN_DROPPED:
+    if name in OWNED or name in KNOWN_DROPPED or name in NOT_CARRIED_BY_DESIGN:
         return
     f = pb.Provenance.DESCRIPTOR.fields_by_name[name]
     assert _value(out.provenance, f) == _value(src.provenance, f), (
@@ -202,12 +207,30 @@ def test_owned_field_is_the_hops_own(name, src, out):
             f"provenance.{name} is unset: dropped, not owned")
 
 
-def test_known_gap_derived_event_drops_unowned_provenance(src, out):
-    # KNOWN GAP: the hop drops these fields today and does not own them.
-    # Whether a derived event should carry each is a judgement for this site
-    # that is still open; this test pins today's behaviour so a change either
-    # way is seen.
-    for name in sorted(KNOWN_DROPPED):
+def test_not_carried_by_design_fields_are_empty_on_the_output(src, out):
+    for name in sorted(NOT_CARRIED_BY_DESIGN):
         f = pb.Provenance.DESCRIPTOR.fields_by_name[name]
         assert _is_set(src.provenance, f), name
         assert not _is_set(out.provenance, f), name
+
+
+LABEL_FIELDS = ("label", "label_source", "label_declaration_id",
+                "label_declared_under")
+
+
+def test_label_without_a_nation_is_not_carried_and_no_nation_is_invented(src):
+    """The nation gates the label (outputs.build_event, the `if
+    src.provenance.originator_nation` before `_copy_label`). A source with a
+    label and its three label fields but no originator_nation gives a derived
+    event with no label and none of the three fields (all or nothing), and
+    originator_nation stays empty. This case pins that gate."""
+    e = pb.EntityTelemetryEvent()
+    e.asset.asset_id = "a-1"
+    fill(e.provenance)
+    e.provenance.ClearField("originator_nation")
+    for n in LABEL_FIELDS:
+        assert _is_set(e.provenance, pb.Provenance.DESCRIPTOR.fields_by_name[n]), n
+    o = outputs.build_event(e, pb.SustainmentMetrics(), OUT, **ARGS)
+    assert o.provenance.originator_nation == ""
+    for n in LABEL_FIELDS:
+        assert not _is_set(o.provenance, pb.Provenance.DESCRIPTOR.fields_by_name[n]), n
