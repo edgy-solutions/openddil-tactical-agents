@@ -89,6 +89,11 @@ def _wire(app: Application, decl: declaration.Declaration, unit: Unit, params: d
         decl.unit, decl.version, declaration.config_hash(decl.unit, decl.version, params), params,
         decl.state_persistence,
     )
+    log.warning(
+        "algorithm unit state starts empty: unit=%s its state is held in memory and starts empty "
+        "in this process; reading resumes at the consumer group's committed offset, so state "
+        "built from earlier records is not rebuilt", decl.unit,
+    )
     # No window hooks: units that need them were refused above.
     wiring = Wiring(unit, decl, None, {}, {})
     runner.wirings[decl.unit] = wiring

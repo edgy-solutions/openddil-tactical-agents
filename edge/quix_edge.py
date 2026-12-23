@@ -39,6 +39,10 @@ def make_app() -> Application:
         broker_address=os.getenv("KAFKA_BROKERS", "redpanda-edge:9092"),
         consumer_group=f"openddil-quix-{edge_id}",
         auto_offset_reset="earliest",
+        # Topics are created by the deployment with their real partition
+        # counts. A missing topic must stop the start, not be created here
+        # with the library defaults (1 partition, replication factor 1).
+        auto_create_topics=False,
         consumer_extra_config={"max.partition.fetch.bytes": _MAX_FETCH},
     )
 

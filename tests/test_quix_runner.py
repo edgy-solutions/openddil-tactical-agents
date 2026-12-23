@@ -247,3 +247,45 @@ def test_quix_kafka_integration(kafka, monkeypatch):
     consumer.close()
     # Per asset order is kept (one key, one partition); compare as multisets across assets.
     assert sorted(got) == sorted(want)
+
+
+# --- packaging, restart warning, topic creation ------------------------------------------------
+
+def test_quix_library_is_an_extra_not_a_shared_dependency():
+    import tomllib
+    proj = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert not any(dep.startswith("quixstreams") for dep in proj["dependencies"])
+    assert any(dep.startswith("quixstreams") for dep in proj["optional-dependencies"]["quix"])
+
+
+def test_only_the_quix_image_installs_the_quix_extra():
+    quix = (ROOT / "edge" / "quix" / "Dockerfile").read_text()
+    faust_df = (ROOT / "edge" / "faust" / "Dockerfile").read_text()
+    assert "--extra quix" in quix
+    assert "--extra quix" not in faust_df
+
+
+def test_build_warns_once_per_unit_that_state_starts_empty(monkeypatch, caplog):
+    env(monkeypatch, "element_bands")
+    with caplog.at_level(logging.INFO, logger="algorithm_runtime"):
+        quix_runner.build(quix_app())
+    warns = [r for r in caplog.records
+             if r.name == "algorithm_runtime" and r.levelno == logging.WARNING]
+    assert len(warns) == 1
+    msg = warns[0].getMessage()
+    assert "unit=element_bands" in msg
+    assert "starts empty" in msg and "committed offset" in msg
+
+
+def test_make_app_turns_topic_creation_off(monkeypatch):
+    import quix_edge
+    seen = {}
+
+    class SpyApplication:
+        def __init__(self, **kw):
+            seen.update(kw)
+
+    monkeypatch.setenv("OPENDDIL_EDGE_ID", EDGE)
+    monkeypatch.setattr(quix_edge, "Application", SpyApplication)
+    quix_edge.make_app()
+    assert seen["auto_create_topics"] is False

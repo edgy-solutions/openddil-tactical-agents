@@ -17,7 +17,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 # Install Python dependencies into a dedicated virtual environment
 WORKDIR /app
 COPY pyproject.toml .
-RUN uv pip compile pyproject.toml -o requirements.txt && \
+RUN uv pip compile pyproject.toml --extra quix -o requirements.txt && \
     uv pip install --no-cache -r requirements.txt
 
 # Stage 2: Debug
