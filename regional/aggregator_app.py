@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from datetime import timedelta
@@ -171,24 +172,7 @@ def make_aggregator_app(
         Apps + sidecar producer; asset-cm-state via the hq cm-state
         source App)."""
         async for raw in stream:
-            if not raw:
-                continue
-            env = inp_pb.RegionalAggregatorInput()
-            try:
-                env.ParseFromString(raw)
-            except Exception as exc:
-                log.warning("aggregator(%s): bad envelope bytes (len=%d): %s",
-                            region_id, len(raw), exc)
-                continue
-            # Defensive cross-check: an envelope tagged with a different
-            # region_id is a deployment-time-contract violation per
-            # ADR-0023. Log and drop rather than poisoning state.
-            if env.region_id and env.region_id != region_id:
-                log.warning("aggregator(%s): dropped envelope tagged "
-                            "region_id=%r (cross-region leakage?)",
-                            region_id, env.region_id)
-                continue
-            await _dispatch_envelope(env, assets_latest)
+            await _handle_fan_in_record(raw, region_id, assets_latest)
 
     # Faust refuses Table writes outside stream iteration, and a timer body
     # runs outside any stream. The timer therefore only sends a tick; the
@@ -221,14 +205,41 @@ def make_aggregator_app(
     return app
 
 
+async def _handle_fan_in_record(raw, region_id: str, assets_latest) -> None:
+    """One record from the fan-in topic: parse it, drop it if it is tagged
+    for another region, else dispatch it."""
+    if not raw:
+        return
+    env = inp_pb.RegionalAggregatorInput()
+    try:
+        env.ParseFromString(raw)
+    except Exception as exc:
+        _note_bad_envelope_bytes(region_id, len(raw), exc)
+        return
+    # Defensive cross-check: an envelope tagged with a different
+    # region_id is a deployment-time-contract violation per
+    # ADR-0023. Count, log and drop rather than poisoning state.
+    if env.region_id and env.region_id != region_id:
+        _note_envelope_for_other_region(region_id, env.region_id)
+        return
+    await _dispatch_envelope(env, assets_latest)
+
+
 async def _dispatch_envelope(
     env: inp_pb.RegionalAggregatorInput,
     assets_latest,
 ) -> None:
     asset_id = env.asset_id or ""
-    if not asset_id:
-        return
     payload = env.WhichOneof("payload")
+    if not asset_id:
+        # Counted, never dropped silently. A CM record is counted with the
+        # other refused CM records, so their counters add up to every CM
+        # record dropped.
+        if payload == "asset_cm_state_json":
+            _note_bad_cm_asset_id("the envelope's", "")
+        else:
+            _note_envelope_without_asset_id(payload)
+        return
     if payload == "logistics_status":
         await _apply_logistics_status(env, assets_latest)
     elif payload == "derived_sustainment":
@@ -247,7 +258,11 @@ async def _dispatch_envelope(
         # for forward-compat), unwrap it here.
         try:
             envelope_json = json.loads(env.asset_cm_state_json)
-        except Exception:
+        except Exception as exc:
+            _note_bad_cm_json(asset_id, exc)
+            return
+        if not isinstance(envelope_json, dict):
+            _note_bad_cm_json(asset_id, envelope_json)
             return
         await _apply_cm_state(envelope_json, assets_latest)
     elif payload == "operational_claim":
@@ -340,27 +355,243 @@ async def _apply_operational_claim(env, assets_latest) -> None:
     assets_latest[asset_id] = state
 
 
+_refused_nation_pairs = 0
+_refused_cm_values = 0
+_bad_cm_json = 0
+_bad_cm_asset_ids = 0
+_envelopes_without_asset_id = 0
+_envelopes_for_other_region = 0
+_bad_envelope_bytes = 0
+
+
+def refused_nation_pairs() -> int:
+    """How many CM records `_apply_cm_state` has refused for a bad nation pair,
+    or for a `provenance` it read that is not an object.
+
+    Each refusal drops the whole record, and each dropped CM record is
+    counted once, under its first fault. The CM records dropped since start
+    are this count, plus `refused_cm_values()`, `bad_cm_json()` and
+    `bad_cm_asset_ids()`."""
+    return _refused_nation_pairs
+
+
+def refused_cm_values() -> int:
+    """How many CM records `_apply_cm_state` has refused because the status
+    or the lifecycle is not an integer. Each refusal drops the whole record."""
+    return _refused_cm_values
+
+
+def bad_cm_json() -> int:
+    """How many enveloped CM records were dropped because their JSON did not
+    parse, or did not parse to an object."""
+    return _bad_cm_json
+
+
+def bad_cm_asset_ids() -> int:
+    """How many CM records were dropped because an asset_id was not a
+    non-empty string: the envelope's (empty), or the record's own (missing,
+    empty, or not a string)."""
+    return _bad_cm_asset_ids
+
+
+def envelopes_without_asset_id() -> int:
+    """How many envelopes with a payload other than a CM record were dropped
+    because their asset_id was empty."""
+    return _envelopes_without_asset_id
+
+
+def envelopes_for_other_region() -> int:
+    """How many envelopes were dropped because they were tagged with another
+    region's region_id. Any payload; a CM record dropped here is not in the
+    CM sum under `refused_nation_pairs()`."""
+    return _envelopes_for_other_region
+
+
+def bad_envelope_bytes() -> int:
+    """How many fan-in records were dropped because their bytes did not parse
+    as an envelope. Nothing in them is read, so none is in the CM sum."""
+    return _bad_envelope_bytes
+
+
+def _note_bad_envelope_bytes(region_id: str, length: int, exc) -> None:
+    """Count and log fan-in bytes that did not parse. The exception's type
+    and the length only, never the bytes or the exception's text."""
+    global _bad_envelope_bytes
+    _bad_envelope_bytes += 1
+    log.warning("aggregator(%s): dropped fan-in record: its bytes did not "
+                "parse as an envelope: %s, %d bytes (dropped so far: %d)",
+                region_id, type(exc).__name__, length, _bad_envelope_bytes)
+
+
+def _note_envelope_for_other_region(region_id: str, tag: str) -> None:
+    """Count and log an envelope tagged for another region."""
+    global _envelopes_for_other_region
+    _envelopes_for_other_region += 1
+    log.warning("aggregator(%s): dropped envelope tagged region_id=%r "
+                "(cross-region leakage?) (dropped so far: %d)", region_id,
+                tag, _envelopes_for_other_region)
+
+
+def _note_bad_cm_asset_id(whose: str, value) -> None:
+    """Count and log a CM record dropped for its asset_id. Type only."""
+    global _bad_cm_asset_ids
+    _bad_cm_asset_ids += 1
+    log.warning("aggregator: refused CM record, nothing applied: %s asset_id "
+                "is %s, not a non-empty string (refused so far: %d)", whose,
+                "missing or null" if value is None
+                else "an empty string" if value == ""
+                else _shape(value),
+                _bad_cm_asset_ids)
+
+
+def _note_envelope_without_asset_id(payload) -> None:
+    """Count and log an envelope dropped for an empty asset_id."""
+    global _envelopes_without_asset_id
+    _envelopes_without_asset_id += 1
+    log.warning("aggregator: dropped envelope with payload %s: its asset_id "
+                "is empty (dropped so far: %d)", payload,
+                _envelopes_without_asset_id)
+
+
+def _note_bad_cm_json(asset_id: str, what) -> None:
+    """Count and log an enveloped CM record whose JSON is unusable.
+
+    Shape only: the exception's type, or the parsed value's type, never the
+    text or the value."""
+    global _bad_cm_json
+    _bad_cm_json += 1
+    log.warning("aggregator: dropped enveloped CM record for asset %s: its JSON "
+                "%s (dropped so far: %d)", asset_id,
+                ("did not parse: " + type(what).__name__)
+                if isinstance(what, Exception)
+                else "parsed to " + type(what).__name__ + ", not an object",
+                _bad_cm_json)
+
+
+def _cm_int(value) -> int | None:
+    """The integer a status or lifecycle field carries, or None if it is not one.
+
+    Missing or null reads as 0, as before. An int is itself. A float is
+    accepted only when it is finite and whole. A bool, a string (even of
+    digits), a list or an object is not an integer."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _note_refused_value(asset_id: str, field: str, value) -> None:
+    """Count and log a record dropped for a status or lifecycle that is not
+    an integer. Shape only: never the value."""
+    global _refused_cm_values
+    _refused_cm_values += 1
+    log.warning("aggregator: refused CM record for asset %s, nothing applied: "
+                "%s is %s, not an integer (refused so far: %d)", asset_id,
+                field, _shape(value), _refused_cm_values)
+
+
+def _shape(value) -> str:
+    """The type of a value, and for a list the types of its non-string items."""
+    shape = type(value).__name__
+    if isinstance(value, list):
+        odd = sorted({type(x).__name__ for x in value if not isinstance(x, str)})
+        if odd:
+            shape += " with non-string items of type " + ",".join(odd)
+    return shape
+
+
+def _note_refused_pair(asset_id: str, reason: str, value) -> None:
+    """Count and log a dropped record. Shape only: never the value or an item."""
+    global _refused_nation_pairs
+    _refused_nation_pairs += 1
+    log.warning("aggregator: refused CM record for asset %s, nothing applied: "
+                "nation pair %s is %s (refused so far: %d)", asset_id, reason,
+                _shape(value),
+                _refused_nation_pairs)
+
+
+def _is_empty_release(release) -> bool:
+    """None, or an empty list/string/object: what an unlabelled row sends."""
+    return release is None or (hasattr(release, "__len__") and len(release) == 0)
+
+
 async def _apply_cm_state(envelope_json: dict, assets_latest) -> None:
-    asset_id = envelope_json.get("asset_id") or ""
-    if not asset_id:
+    # An asset_id that is not a non-empty string refuses the record, counted
+    # and logged by type: a list or an object could not key the table.
+    asset_id = envelope_json.get("asset_id")
+    if not isinstance(asset_id, str) or not asset_id:
+        _note_bad_cm_asset_id("the record's", asset_id)
         return
-    state = assets_latest[asset_id]
-    state.cm_overall_status = int(envelope_json.get("overall_status") or 0)
-    state.cm_lifecycle = int(envelope_json.get("lifecycle") or 0)
-    state.last_updated_ns = int(time.time() * 1_000_000_000)
-    state.last_source_edge_id = envelope_json.get("edge_id") or state.last_source_edge_id
     # cm-service puts the nation pair at the TOP level of asset-cm-state;
     # `provenance` is an older shape, read only when neither key is there.
     # An unlabelled row sends "" and [] (never null), so only a non-empty
     # nation labels the row. For a labelled row `[]` is a real value
-    # (released to no other nation) and replaces the earlier list.
+    # (released to no other nation) and replaces the earlier list. A missing
+    # or null releasable_to reads as [].
+    #
+    # A bad pair refuses the WHOLE record: nothing from it is applied, not the
+    # status, lifecycle, update time or source edge either, and the refusal
+    # is counted and logged by shape only. The asset then looks as old as its
+    # last good record; a first record that is refused stores no row at all.
+    # Bad means: a nation that is not a string; a releasable_to that is not
+    # a list of strings (a string, number, bool, object, or a list holding a
+    # non-string) beside a nation; or a non-empty releasable_to with no
+    # nation.
+    # A status or lifecycle that is not an integer refuses the whole record
+    # too, checked before the row is read, so no conversion can raise out of
+    # the agent loop. So does a `provenance` that is read and is not an
+    # object; a missing or null one reads as no pair.
+    status = _cm_int(envelope_json.get("overall_status"))
+    if status is None:
+        _note_refused_value(asset_id, "overall_status",
+                            envelope_json.get("overall_status"))
+        return
+    lifecycle = _cm_int(envelope_json.get("lifecycle"))
+    if lifecycle is None:
+        _note_refused_value(asset_id, "lifecycle", envelope_json.get("lifecycle"))
+        return
     pair = envelope_json
     if "originator_nation" not in pair and "releasable_to" not in pair:
-        pair = envelope_json.get("provenance") or {}
+        pair = envelope_json.get("provenance")
+        if pair is None:
+            pair = {}
+        elif not isinstance(pair, dict):
+            _note_refused_pair(asset_id, "provenance (not an object)", pair)
+            return
     nation = pair.get("originator_nation")
-    if isinstance(nation, str) and nation:
+    release = pair.get("releasable_to")
+    labelled = False
+    if nation is not None and not isinstance(nation, str):
+        _note_refused_pair(asset_id, "originator_nation", nation)
+        return
+    if not nation:
+        # No nation. An unlabelled row (empty or null release) is normal and
+        # silent; a non-empty release with no nation is a lone release.
+        if not _is_empty_release(release):
+            _note_refused_pair(
+                asset_id, "releasable_to (with no originator_nation)", release)
+            return
+    else:
+        if release is None:
+            release = []
+        if not (isinstance(release, list)
+                and all(isinstance(x, str) for x in release)):
+            _note_refused_pair(asset_id, "releasable_to", release)
+            return
+        labelled = True
+    state = assets_latest[asset_id]
+    state.cm_overall_status = status
+    state.cm_lifecycle = lifecycle
+    state.last_updated_ns = int(time.time() * 1_000_000_000)
+    state.last_source_edge_id = envelope_json.get("edge_id") or state.last_source_edge_id
+    if labelled:
         state.originator_nation = nation
-        state.releasable_to = [str(x) for x in (pair.get("releasable_to") or [])]
+        state.releasable_to = list(release)
     assets_latest[asset_id] = state
 
 
