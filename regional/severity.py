@@ -114,7 +114,9 @@ def counts_as_configuration_operationally_green(
     non_operational, so it is not green in operation. An unset state (a
     fusion that predates the field, or no logistics status yet) is not
     counted. So the count reads 0 both when no asset is green and when
-    fusion sends no state; the count alone cannot tell the two apart.
+    the statuses carry no state at all (a fusion that predates the state,
+    or one that could not judge it); the count alone cannot tell the two
+    apart.
     No waiver is claimed.
     """
     if lifecycle == _LC_DECOMMISSIONED:
