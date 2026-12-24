@@ -52,6 +52,9 @@ _LC_ACTIVE = 2
 _LC_STALE = 3
 _LC_DECOMMISSIONED = 4
 
+# ConfigurationDiscrepancyState enum values (from logistics_status.proto)
+_CDS_OPERATIONALLY_GREEN = 2
+
 # Rank order — higher index = worse bucket. Used to combine logistics and
 # cm-state buckets via max-by-rank.
 _BUCKET_RANK = {
@@ -83,6 +86,10 @@ def bucket_from_cm_state(overall_status: int, lifecycle: int) -> Bucket:
     # buckets via this path. The disagreement between CM and operational
     # posture stays visible via the ConstrainingFactor list on the
     # per-asset drill-in; the rollup counts reflect functional severity.
+    # Because of the cap, the degraded bucket alone cannot tell an asset
+    # degraded only by its configuration records from one degraded in
+    # operation; the fleet summary counts the first kind beside the
+    # buckets (see counts_as_configuration_operationally_green).
     if lifecycle == _LC_DECOMMISSIONED:
         return "non_operational"
     if overall_status == _CM_NMC:
@@ -92,6 +99,25 @@ def bucket_from_cm_state(overall_status: int, lifecycle: int) -> Bucket:
     if overall_status == _CM_MINOR or lifecycle == _LC_STALE:
         return "degraded"
     return "nominal"
+
+
+def counts_as_configuration_operationally_green(
+        configuration_discrepancy: int, lifecycle: int) -> bool:
+    """Whether an asset counts in the fleet summary's
+    configuration_discrepancy_operationally_green (ADR-0035 IH-2, amended
+    2026-12-24).
+
+    The state comes from fusion, on the asset's latest logistics status:
+    OPERATIONALLY_GREEN means the configuration factor is the only factor
+    there that is not OK. The count sits beside the buckets, not in place
+    of one. A decommissioned asset is not counted: its bucket is
+    non_operational, so it is not green in operation. An unset state (a
+    fusion that predates the field, or no logistics status yet) is not
+    counted. No waiver is claimed.
+    """
+    if lifecycle == _LC_DECOMMISSIONED:
+        return False
+    return configuration_discrepancy == _CDS_OPERATIONALLY_GREEN
 
 
 def worse_bucket(a: Bucket, b: Bucket) -> Bucket:
