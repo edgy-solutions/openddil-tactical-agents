@@ -113,7 +113,9 @@ def counts_as_configuration_operationally_green(
     of one. A decommissioned asset is not counted: its bucket is
     non_operational, so it is not green in operation. An unset state (a
     fusion that predates the field, or no logistics status yet) is not
-    counted. No waiver is claimed.
+    counted. So the count reads 0 both when no asset is green and when
+    fusion sends no state; the count alone cannot tell the two apart.
+    No waiver is claimed.
     """
     if lifecycle == _LC_DECOMMISSIONED:
         return False

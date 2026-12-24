@@ -236,6 +236,33 @@ def test_the_count_is_set_when_it_is_zero():
     assert msg.configuration_discrepancy_operationally_green == 0
 
 
+def test_a_region_whose_statuses_carry_no_state_reads_zero_like_none_green():
+    # The limit of the count: when fusion sends no state, the count reads
+    # 0, the same as a region where no asset is green. The count alone
+    # cannot tell the two apart; only a field left unset (an aggregator
+    # that predates it) reads "not counted".
+    def _region(state):
+        table = _Table()
+        for asset_id, cm_status in (("a1", CM_NMC), ("a2", CM_MAJOR)):
+            _run(agg._dispatch_envelope(_logistics_envelope(
+                asset_id, lpb.LOGISTICS_SEVERITY_DEGRADED, state,
+                [("cm.overall_status", lpb.LOGISTICS_SEVERITY_DEGRADED)]), table))
+            _run(agg._apply_cm_state(
+                {"asset_id": asset_id, "overall_status": cm_status,
+                 "lifecycle": LC_ACTIVE}, table))
+        _run(agg._dispatch_envelope(_logistics_envelope(
+            "a3", lpb.LOGISTICS_SEVERITY_OK, state), table))
+        return _fleet(table.items())
+
+    no_state = _region(UNSET)
+    none_green = _region(WITH_OTHERS)
+    for msg in (no_state, none_green):
+        assert msg.HasField("configuration_discrepancy_operationally_green")
+        assert msg.configuration_discrepancy_operationally_green == 0
+        assert (msg.nominal, msg.degraded, msg.asset_count) == (1, 2, 3)
+    assert no_state == none_green
+
+
 def test_a_retired_partial_sets_the_count_to_zero():
     fs, tf, wt = _Topic(), _Topic(), _Topic()
     _run(agg._send_retirement(
