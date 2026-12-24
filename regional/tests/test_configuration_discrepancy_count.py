@@ -261,11 +261,14 @@ def test_a_region_whose_statuses_carry_no_state_reads_zero_like_none_green():
         assert msg.HasField("configuration_discrepancy_operationally_green")
         assert msg.configuration_discrepancy_operationally_green == 0
         assert (msg.nominal, msg.degraded, msg.asset_count) == (1, 2, 3)
-    # The green count alone reads the same; the unknown count tells them apart.
-    assert (no_state.configuration_discrepancy_operationally_green
-            == none_green.configuration_discrepancy_operationally_green)
+    # With the unknown count cleared, the two summaries are equal whole:
+    # the green count and every bucket read the same. The unknown count
+    # alone tells them apart.
     assert no_state.configuration_discrepancy_state_unknown == 3
     assert none_green.configuration_discrepancy_state_unknown == 0
+    for msg in (no_state, none_green):
+        msg.ClearField("configuration_discrepancy_state_unknown")
+    assert no_state == none_green
 
 
 def test_a_retired_partial_sets_the_count_to_zero():
