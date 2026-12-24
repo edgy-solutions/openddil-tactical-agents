@@ -62,6 +62,7 @@ from severity import (
     bucket_from_cm_state,
     bucket_from_logistics_severity,
     counts_as_configuration_operationally_green,
+    counts_as_configuration_state_unknown,
     worse_bucket,
 )
 
@@ -456,6 +457,7 @@ async def _send_retirement(
             region_id=region_id, nominal=0, degraded=0, critical=0,
             non_operational=0, destroyed=0, deactivated=0, removed=0,
             asset_count=0, configuration_discrepancy_operationally_green=0,
+            configuration_discrepancy_state_unknown=0,
         )
         out = out_fleet_summary
     elif stream == "factors":
@@ -508,9 +510,12 @@ async def _emit_class(
         "destroyed": 0, "deactivated": 0, "removed": 0,
     }
     # ADR-0035 IH-2 (amended 2026-12-24): beside the buckets, not a fifth
-    # one. Only assets counted in a bucket can count here, so a terminal
-    # asset never does.
+    # one. Only assets counted in a bucket can count in either count, so a
+    # terminal asset never does. The second count is of assets whose state
+    # is not known, which tells a region with no green asset from a region
+    # whose statuses carry no state.
     config_ops_green = 0
+    config_state_unknown = 0
     for _asset_id, state in snapshot:
         if state.operational_status:
             counts[state.operational_status] = counts[state.operational_status] + 1
@@ -522,6 +527,8 @@ async def _emit_class(
         if counts_as_configuration_operationally_green(
                 state.configuration_discrepancy, state.cm_lifecycle):
             config_ops_green += 1
+        if counts_as_configuration_state_unknown(state.configuration_discrepancy):
+            config_state_unknown += 1
     fs_msg = fs_pb.RegionFleetSummary(
         region_id=region_id,
         nominal=counts["nominal"],
@@ -533,6 +540,7 @@ async def _emit_class(
         removed=counts["removed"],
         asset_count=sum(counts.values()),
         configuration_discrepancy_operationally_green=config_ops_green,
+        configuration_discrepancy_state_unknown=config_state_unknown,
     )
     fs_msg.observed_at.CopyFrom(now_ts)
     _stamp_provenance(fs_msg.provenance, region_id, now_ts, releasable)

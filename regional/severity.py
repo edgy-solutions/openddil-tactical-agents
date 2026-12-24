@@ -53,7 +53,9 @@ _LC_STALE = 3
 _LC_DECOMMISSIONED = 4
 
 # ConfigurationDiscrepancyState enum values (from logistics_status.proto)
+_CDS_NONE = 1
 _CDS_OPERATIONALLY_GREEN = 2
+_CDS_WITH_OTHER_FACTORS = 3
 
 # Rank order — higher index = worse bucket. Used to combine logistics and
 # cm-state buckets via max-by-rank.
@@ -116,12 +118,31 @@ def counts_as_configuration_operationally_green(
     counted. So the count reads 0 both when no asset is green and when
     the statuses carry no state at all (a fusion that predates the state,
     or one that could not judge it); the count alone cannot tell the two
-    apart.
+    apart. The second count, configuration_discrepancy_state_unknown (see
+    counts_as_configuration_state_unknown), does.
     No waiver is claimed.
     """
     if lifecycle == _LC_DECOMMISSIONED:
         return False
     return configuration_discrepancy == _CDS_OPERATIONALLY_GREEN
+
+
+def counts_as_configuration_state_unknown(configuration_discrepancy: int) -> bool:
+    """Whether an asset counts in the fleet summary's
+    configuration_discrepancy_state_unknown (ADR-0035 IH-2, amended
+    2026-12-24).
+
+    The count is of assets whose configuration-discrepancy state is not
+    known. The state is known when it is one of NONE, OPERATIONALLY_GREEN
+    or WITH_OTHER_FACTORS. Anything else is unknown: 0, which is an unset
+    field, an UNSPECIFIED state, or no logistics status yet, and any
+    value this aggregator does not recognise, because it cannot say what
+    that value means. The rule takes no lifecycle: a decommissioned asset
+    whose state is not known is counted, and one whose state is known is
+    not. The count sits beside the buckets, not in place of one.
+    """
+    return configuration_discrepancy not in (
+        _CDS_NONE, _CDS_OPERATIONALLY_GREEN, _CDS_WITH_OTHER_FACTORS)
 
 
 def worse_bucket(a: Bucket, b: Bucket) -> Bucket:
