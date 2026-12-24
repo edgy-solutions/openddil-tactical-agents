@@ -136,6 +136,45 @@ def test_a_status_from_a_fusion_without_the_field_is_not_counted():
     assert msg.configuration_discrepancy_operationally_green == 0
 
 
+def test_a_later_status_without_the_field_overwrites_green_with_unset():
+    # The latest status wins, the field included: a status that does not
+    # carry the field sets the stored value back to 0, so a green read
+    # from an earlier status is not kept past it.
+    table = _Table()
+    _run(agg._dispatch_envelope(_logistics_envelope(
+        "a1", lpb.LOGISTICS_SEVERITY_DEGRADED, GREEN,
+        [("cm.overall_status", lpb.LOGISTICS_SEVERITY_DEGRADED)]), table))
+    assert _fleet(table.items()).configuration_discrepancy_operationally_green == 1
+
+    _run(agg._dispatch_envelope(_logistics_envelope(
+        "a1", lpb.LOGISTICS_SEVERITY_DEGRADED, UNSET,
+        [("cm.overall_status", lpb.LOGISTICS_SEVERITY_DEGRADED)]), table))
+    assert table["a1"].configuration_discrepancy == 0
+    msg = _fleet(table.items())
+    assert msg.degraded == 1
+    assert msg.configuration_discrepancy_operationally_green == 0
+
+
+@pytest.mark.parametrize("cm_status", [CM_MAJOR, CM_NMC])
+def test_unspecified_with_a_configuration_factor_is_not_counted(cm_status):
+    # Fusion sends UNSPECIFIED when it cannot judge every input, such as
+    # an unknown configuration status or telemetry with no sample time,
+    # even with the configuration factor at degraded. Regional does not
+    # infer green from its own configuration view: the asset is degraded
+    # and not counted.
+    table = _Table()
+    _run(agg._dispatch_envelope(_logistics_envelope(
+        "a1", lpb.LOGISTICS_SEVERITY_DEGRADED, UNSET,
+        [("cm.overall_status", lpb.LOGISTICS_SEVERITY_DEGRADED)]), table))
+    _run(agg._apply_cm_state(
+        {"asset_id": "a1", "overall_status": cm_status, "lifecycle": LC_ACTIVE},
+        table))
+    assert table["a1"].cm_overall_status == cm_status
+    msg = _fleet(table.items())
+    assert msg.degraded == 1
+    assert msg.configuration_discrepancy_operationally_green == 0
+
+
 def test_a_stored_state_from_before_the_field_reads_as_unset():
     stored = agg.AssetState.from_data({"logistics_severity": 2, "cm_overall_status": CM_NMC})
     assert stored.configuration_discrepancy == 0
