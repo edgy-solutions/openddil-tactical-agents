@@ -22,6 +22,7 @@ Per-asset Table (`region_assets_latest`) keyed by asset_id. Tracks each
 asset's latest contributions to all three rollups:
   - logistics_severity (int from LogisticsSeverity)
   - logistics_factors  (list of {factor_id, severity_name})
+  - configuration_discrepancy (int from ConfigurationDiscrepancyState)
   - cm_overall_status, cm_lifecycle  (ints from cm-state JSON)
   - sustainment_wear    (dict of {component_id: {unit, rul_remaining}})
   - last_updated_ns
@@ -60,6 +61,8 @@ from openddil.telemetry.v1 import telemetry_pb2 as tpb
 from severity import (
     bucket_from_cm_state,
     bucket_from_logistics_severity,
+    counts_as_configuration_operationally_green,
+    counts_as_configuration_state_unknown,
     worse_bucket,
 )
 
@@ -100,6 +103,9 @@ class AssetState(faust.Record, serializer="json"):
     # list of (factor_id, severity_name) tuples for the most recent
     # logistics update.
     logistics_factors: list = []
+    # ConfigurationDiscrepancyState from the most recent logistics update;
+    # 0 (unset) until one arrives, or when fusion predates the field.
+    configuration_discrepancy: int = 0
     cm_overall_status: int = 0
     cm_lifecycle: int = 0
     # dict {component_id: {"unit": str, "rul": float}}
@@ -266,6 +272,7 @@ async def _apply_logistics_status(env, assets_latest) -> None:
         for f in upd.status.constraining_factors
         if int(f.severity) > 1  # > OK
     ]
+    state.configuration_discrepancy = int(upd.status.configuration_discrepancy)
     state.last_updated_ns = int(time.time() * 1_000_000_000)
     state.last_source_edge_id = env.source_edge_id or ""
     _carry_labels(state, upd.provenance)
@@ -449,7 +456,8 @@ async def _send_retirement(
         msg = fs_pb.RegionFleetSummary(
             region_id=region_id, nominal=0, degraded=0, critical=0,
             non_operational=0, destroyed=0, deactivated=0, removed=0,
-            asset_count=0,
+            asset_count=0, configuration_discrepancy_operationally_green=0,
+            configuration_discrepancy_state_unknown=0,
         )
         out = out_fleet_summary
     elif stream == "factors":
@@ -501,6 +509,13 @@ async def _emit_class(
         "nominal": 0, "degraded": 0, "critical": 0, "non_operational": 0,
         "destroyed": 0, "deactivated": 0, "removed": 0,
     }
+    # ADR-0035 IH-2 (amended 2026-12-24): beside the buckets, not a fifth
+    # one. Only assets counted in a bucket can count in either count, so a
+    # terminal asset never does. The second count is of assets whose state
+    # is not known, which tells a region with no green asset from a region
+    # whose statuses carry no state.
+    config_ops_green = 0
+    config_state_unknown = 0
     for _asset_id, state in snapshot:
         if state.operational_status:
             counts[state.operational_status] = counts[state.operational_status] + 1
@@ -509,6 +524,11 @@ async def _emit_class(
         cm_bucket = bucket_from_cm_state(state.cm_overall_status, state.cm_lifecycle)
         bucket = worse_bucket(logistics_bucket, cm_bucket)
         counts[bucket] = counts[bucket] + 1
+        if counts_as_configuration_operationally_green(
+                state.configuration_discrepancy, state.cm_lifecycle):
+            config_ops_green += 1
+        if counts_as_configuration_state_unknown(state.configuration_discrepancy):
+            config_state_unknown += 1
     fs_msg = fs_pb.RegionFleetSummary(
         region_id=region_id,
         nominal=counts["nominal"],
@@ -519,6 +539,8 @@ async def _emit_class(
         deactivated=counts["deactivated"],
         removed=counts["removed"],
         asset_count=sum(counts.values()),
+        configuration_discrepancy_operationally_green=config_ops_green,
+        configuration_discrepancy_state_unknown=config_state_unknown,
     )
     fs_msg.observed_at.CopyFrom(now_ts)
     _stamp_provenance(fs_msg.provenance, region_id, now_ts, releasable)
