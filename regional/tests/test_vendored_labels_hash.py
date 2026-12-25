@@ -30,14 +30,16 @@ def _actual():
 
 def _unlisted(folder: Path, listed) -> list:
     """Every entry under `folder` that SOURCE.md does not list, whatever its
-    kind: a file of any type, a folder, a link. One exception, because an
-    ordinary test run makes it: the interpreter's cache folder, holding
-    nothing but compiled files of listed modules."""
+    kind: a file of any type, a folder, a link. A listed name passes only as
+    a file that is not a link. One exception, because an ordinary test run
+    makes it: the interpreter's cache folder, holding nothing but compiled
+    files of listed modules."""
     out = []
     for p in sorted(folder.rglob("*")):
         rel = p.relative_to(folder).as_posix()
         parts = rel.split("/")
-        if len(parts) == 1 and rel in listed and p.is_file():
+        if (len(parts) == 1 and rel in listed and p.is_file()
+                and not p.is_symlink()):
             continue
         if parts[0] == "__pycache__" and not p.is_symlink():
             if len(parts) == 1 and p.is_dir():
@@ -89,6 +91,15 @@ def _link(rel, target):
     return lambda d: (d / rel).symlink_to(d / target)
 
 
+def _link_in_place_of(rel):
+    def make(d):
+        elsewhere = d.parent / "same-bytes"
+        elsewhere.write_bytes((d / rel).read_bytes())
+        (d / rel).unlink()
+        (d / rel).symlink_to(elsewhere)
+    return make
+
+
 def _cache_link(d):
     elsewhere = d.parent / "elsewhere"
     elsewhere.mkdir()
@@ -110,6 +121,8 @@ UNLISTED_CASES = {
     "an empty folder": (_folder("empty"), ["empty"]),
     "a folder in place of a listed file": (_folder_in_place_of("policy.py"), ["policy.py"]),
     "a link to a listed file": (_link("link.py", "policy.py"), ["link.py"]),
+    "a listed name as a link to the same bytes": (
+        _link_in_place_of("policy.py"), ["policy.py"]),
     "the cache of a listed module": (_file("__pycache__/policy.cpython-311.pyc"), []),
     "the optimised cache of a listed module": (_file("__pycache__/__init__.cpython-312.opt-1.pyc"), []),
     "an empty cache folder": (_folder("__pycache__"), []),
