@@ -155,13 +155,21 @@ def load_snapshot(paths: Iterable, decl: Declaration) -> dict[str, dict]:
             fv = obj.pop(fence_name, None)
             if fv is not None and (isinstance(fv, bool) or not isinstance(fv, int)):
                 raise ReplayInputError(f"{path}: offset {_offset}: field {fence_name} is not an integer or null")
-        unknown, missing = sorted(set(obj) - set(fields)), sorted(set(fields) - set(obj))
-        if unknown or missing:
-            raise ReplayInputError(f"{path}: offset {_offset}: unknown fields {unknown}, missing fields {missing}")
+        unknown = sorted(set(obj) - set(fields))
+        if unknown:
+            raise ReplayInputError(f"{path}: offset {_offset}: unknown fields {unknown}")
         state = {}
         for name, f in fields.items():
+            if name not in obj:
+                # A value written before the field was declared: the runner's
+                # generated record loads it with the default, and so does this.
+                state[name] = f.default
+                continue
             v = obj[name]
-            if v is None:
+            if f.type == "string":
+                if not isinstance(v, str):
+                    raise ReplayInputError(f"{path}: offset {_offset}: field {name} is not a string")
+            elif v is None:
                 if not f.nullable:
                     raise ReplayInputError(f"{path}: offset {_offset}: field {name} is null but not nullable")
             elif isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -654,7 +662,11 @@ class _Oracle:
         self.old, self.observe, self.derive = old, observe_kinematic, derive_sustainment
 
     def start(self, state: dict | None):
-        return [self.old._AccumulatorRecord(**(state or {}))]
+        # `counted_times` is the unit's own addition; the original record has
+        # no such field. The original folds every sample, resends included,
+        # so it differs from the unit wherever a resend is left out.
+        fields = {k: v for k, v in (state or {}).items() if k != "counted_times"}
+        return [self.old._AccumulatorRecord(**fields)]
 
     def feed(self, holder, raw: bytes):
         """`holder` is a one-item list holding the asset's record, replaced in

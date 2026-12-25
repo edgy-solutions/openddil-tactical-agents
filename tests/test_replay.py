@@ -73,7 +73,13 @@ class Recording:
             track_life_total_km=float(p["track_life_total_km"]),
             engine_life_total_hours=float(p["engine_life_total_hours"]),
             barrel_life_total_rounds=int(p["barrel_life_total_rounds"]),
-            terrain_total_deg_km=float(p["terrain_total_deg_km"])), {})
+            terrain_total_deg_km=float(p["terrain_total_deg_km"])), {}, p["resend_memory_samples"])
+
+        def states():
+            # As the unit writes them: the oracle keeps its list of counted
+            # times aside, and it goes back in under the unit's field.
+            return {x: {**json_state(r), "counted_times": ",".join(map(str, oracle.counted.get(x, [])))}
+                    for x, r in oracle.table.items()}
         self.raw_rows, self.rec_rows = [], []
         self.early_states = self.snap_states = self.end_states = None
         for i, a in enumerate(seq):
@@ -101,13 +107,13 @@ class Recording:
             raw = evt.SerializeToString()
             _asset, _rec, out, _src = oracle.feed(raw)
             if i == snap_at // 2:
-                self.early_states = {x: json_state(r) for x, r in oracle.table.items()}
+                self.early_states = states()
             if i == snap_at - 1:  # the snapshot is the state after record snap_at - 1
-                self.snap_states = {x: json_state(r) for x, r in oracle.table.items()}
+                self.snap_states = states()
             if i >= self.start:
                 self.raw_rows.append((5000 + i, 1000 + i, a.encode(), raw))
                 self.rec_rows.append((7000 + i, 2000 + i, a.encode(), out.SerializeToString()))
-        self.end_states = {x: json_state(r) for x, r in oracle.table.items()}
+        self.end_states = states()
 
     def _log(self, early, states, base):
         def row(offset, asset, state):
@@ -308,3 +314,17 @@ def test_memory_stays_bounded_on_200k_records(tmp_path):
     print(f"peak_tracemalloc_mb={peak / 1e6:.1f}")
     assert r.different == 0 and r.compared > 150_000 and r.aligned == 20
     assert peak < 50 * 1024 * 1024
+
+
+def test_a_snapshot_written_before_counted_times_loads_with_it_empty(tmp_path):
+    _unit, decl = make_wear({})
+    old_value = json.dumps({"cumulative_distance_m": 5.0, "observed_time_first_ns": 1,
+                            "observed_time_last_ns": 2, "terrain_integral_deg_km": 0.0, "rounds_fired": 0,
+                            "last_ecef_x": 1.0, "last_ecef_y": 2.0, "last_ecef_z": 3.0,
+                            "last_pitch_deg": None, "last_roll_deg": None,
+                            "__faust": {"ns": decl.state_record_namespace}}).encode()
+    path = tmp_path / "snapshot.100-100.gz"
+    with gzip.open(path, "wb") as fh:
+        fh.write(b" ".join([b"100", b"100", b64(json.dumps("a-1").encode()), b64(old_value)]) + b"\n")
+    state = replay.load_snapshot([path], decl)["a-1"]
+    assert state["counted_times"] == "" and state["cumulative_distance_m"] == 5.0

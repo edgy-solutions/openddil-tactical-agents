@@ -14,6 +14,7 @@ import json
 import random
 import socket
 import types
+from collections import Counter
 
 import pytest
 from openddil.telemetry.v1 import telemetry_pb2 as pb
@@ -96,6 +97,7 @@ def stream(seed, n, max_step_m, max_dt_s):
     pos = {a: [6_371_000.0 + 100.0 * i, 1_000.0 * i, 500.0 * i] for i, a in enumerate(ASSETS)}
     t = {a: rng.randrange(0, 5_000_000_000) for a in ASSETS}
     out = []
+    sent = {a: [] for a in ASSETS}
     for _ in range(n):
         a = rng.choice(ASSETS)
         if rng.random() < 0.01:
@@ -107,16 +109,24 @@ def stream(seed, n, max_step_m, max_dt_s):
         dt = int(rng.uniform(0, max_dt_s) * 1e9) * (1 if rng.random() > 0.05 else -1)
         t[a] = max(t[a] + dt, 1)
         evt = make_event(rng, "" if rng.random() < 0.005 else a, pos[a], t[a])
-        out.append((a, evt.SerializeToString()))
+        raw = evt.SerializeToString()
+        out.append((a, raw))
+        # A sender's resend: the same bytes again, one of its last few.
+        sent[a] = (sent[a] + [raw])[-8:]
+        if rng.random() < 0.03:
+            out.append((a, rng.choice(sent[a])))
     return out
 
 
 class OldEngine:
     """The original agent's per-event body, with a dict for the table."""
 
-    def __init__(self, coeffs, seeded):
+    def __init__(self, coeffs, seeded, kept):
         self.coeffs = coeffs
         self.table = {a: old._AccumulatorRecord(rounds_fired=r) for a, r in seeded.items()}
+        self.kept = kept
+        self.counted = {}
+        self.folded = self.already = self.unverifiable = 0
 
     def feed(self, raw):
         try:
@@ -133,8 +143,30 @@ class OldEngine:
         ecef_m, pitch_deg, roll_deg, sample_time_ns = kin
         rec = self.table.get(asset_id) or old._AccumulatorRecord()
         state = old._record_to_state(rec)
-        observe_kinematic(state, ecef_m=ecef_m, pitch_deg=pitch_deg,
-                          roll_deg=roll_deg, sample_time_ns=sample_time_ns)
+        # The rules the unit adds to the original, applied here outside the
+        # frozen code, so every fold is still the original's arithmetic,
+        # operation for operation. A sample with no time of its own is folded
+        # but leaves the time window as it was; a time already counted for
+        # the asset (among its last `kept`) is a resend and moves nothing.
+        valid_at = evt.kinematics.position.valid_at
+        own_time = valid_at.seconds * 1_000_000_000 + valid_at.nanos > 0
+        counted = self.counted.setdefault(asset_id, [])
+        if not own_time:
+            self.unverifiable += 1
+            window = (state.observed_time_first_ns, state.observed_time_last_ns)
+            observe_kinematic(state, ecef_m=ecef_m, pitch_deg=pitch_deg,
+                              roll_deg=roll_deg, sample_time_ns=sample_time_ns)
+            state.observed_time_first_ns, state.observed_time_last_ns = window
+        elif sample_time_ns in counted:
+            self.already += 1
+        else:
+            self.folded += 1
+            if not counted and state.last_ecef_m is not None and state.observed_time_last_ns == 0:
+                state.observed_time_first_ns = state.observed_time_last_ns = sample_time_ns
+            observe_kinematic(state, ecef_m=ecef_m, pitch_deg=pitch_deg,
+                              roll_deg=roll_deg, sample_time_ns=sample_time_ns)
+            counted.append(sample_time_ns)
+            del counted[:-self.kept]
         self.table[asset_id] = old._state_to_record(state)
         out = old._build_derived_event(evt, derive_sustainment(state, self.coeffs))
         return asset_id, self.table[asset_id], out, evt
@@ -145,6 +177,7 @@ def json_state(rec):
     d.pop("__faust")  # the namespace differs by design; the changelog test covers it
     for name in runner.FENCE_FIELDS:   # the runner's input fence: not the engine's state
         d.pop(name, None)
+    d.pop("counted_times", None)  # the unit's own field; the oracle keeps its list aside
     return d
 
 
@@ -175,6 +208,8 @@ def pinned(monkeypatch):
 def test_old_and_new_agree_exactly(pinned):
     total = diffs = 0
     outputs_seen = emitted = 0
+    folded = already = unverifiable = 0
+    unit_counts = Counter()
     statuses = set()
     for n, (name, params, step_m, dt_s) in enumerate(SCENARIOS):
         unit, decl = make_wear(params)
@@ -188,7 +223,7 @@ def test_old_and_new_agree_exactly(pinned):
         # Rounds fired has no live writer; seed some assets so the barrel
         # model and its status bands are compared too.
         seeded = {a: 3 * i for i, a in enumerate(ASSETS) if i % 2}
-        oracle = OldEngine(coeffs, seeded)
+        oracle = OldEngine(coeffs, seeded, unit.params["resend_memory_samples"])
         states = {a: dict(core.default_state(decl), rounds_fired=r) for a, r in seeded.items()}
 
         for asset, raw in stream(1000 + n, SAMPLES_PER_SCENARIO, step_m, dt_s):
@@ -197,6 +232,7 @@ def test_old_and_new_agree_exactly(pinned):
             src = pb.EntityTelemetryEvent.FromString(raw) if expected else None
             key = expected[0] if expected else None
             new_state, sends, counters = core.process_one(unit, decl, raw, states.get(key))
+            unit_counts.update(counters)
             if expected is None:
                 if new_state is not None or sends:
                     diffs += 1
@@ -219,8 +255,17 @@ def test_old_and_new_agree_exactly(pinned):
             assert len(stamp.config_hash) == 64
             assert not expected[2].provenance.HasField("producer_stamp")
             outputs_seen += 1
+        folded += oracle.folded
+        already += oracle.already
+        unverifiable += oracle.unverifiable
 
     assert total >= 10_000 and emitted > 0.85 * total
+    # Most compared samples were folded, so the arithmetic was compared; and
+    # some were resends and some had no time, so both rules were compared too,
+    # and the unit counted each one the oracle saw.
+    assert folded > 0.75 * emitted and already > 0.01 * emitted and unverifiable > 0.03 * emitted
+    assert unit_counts["unit.sample_already_counted"] == already
+    assert unit_counts["unit.sample_time_unverifiable"] == unverifiable
     assert diffs == 0
     # The streams reached every wear band under some parameter set, so the
     # status thresholds were compared, not just the nominal case.

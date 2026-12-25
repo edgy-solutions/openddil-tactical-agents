@@ -131,7 +131,8 @@ def test_defaults_resolve_to_the_original_values():
     p = d.resolve_params(wear_decl(), None)
     assert p == {"track_life_total_km": 5000.0, "engine_life_total_hours": 5000.0,
                  "barrel_life_total_rounds": 1000, "terrain_total_deg_km": 100000.0,
-                 "critical_fraction": 1.0, "service_due_fraction": 0.9, "degraded_fraction": 0.5}
+                 "critical_fraction": 1.0, "service_due_fraction": 0.9, "degraded_fraction": 0.5,
+                 "resend_memory_samples": 32}  # the one the original never had
     assert isinstance(p["track_life_total_km"], float)
     assert isinstance(p["barrel_life_total_rounds"], int)
 

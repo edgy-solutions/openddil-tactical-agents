@@ -191,17 +191,23 @@ def test_thermal_params_arrive_through_the_params_json(env, caplog):
 
 
 # --- the generated state record -----------------------------------------------
-def test_changelog_value_loads_into_the_generated_class_and_dumps_byte_identical():
+def test_changelog_value_loads_into_the_generated_class_and_dumps_with_only_the_added_fields():
+    """The original's value loads; `counted_times` and the runner's input
+    fence, which it never had, load empty, and are the only difference when it
+    is written back."""
     cls = runner.make_record_class(wear_decl())
     rec = cls.loads(CHANGELOG_VALUE, serializer="json")
     assert isinstance(rec, cls)
     assert (rec.cumulative_distance_m, rec.rounds_fired, rec.last_ecef_y, rec.last_roll_deg) == (
         12345.5, 3, -2.5, None)
+    assert rec.counted_times == ""
     # A value written before the fence existed loads with no fence.
     assert (rec.runner_input_partition, rec.runner_input_offset) == (None, None)
+    assert rec.dumps() == CHANGELOG_VALUE.replace(
+        b',"__faust"', b',"counted_times":"","runner_input_partition":null,"runner_input_offset":null,"__faust"')
     # A value that carries the fence round-trips byte for byte.
     fenced = CHANGELOG_VALUE.replace(
-        b'"__faust"', b'"runner_input_partition":2,"runner_input_offset":907,"__faust"')
+        b'"__faust"', b'"counted_times":"","runner_input_partition":2,"runner_input_offset":907,"__faust"')
     frec = cls.loads(fenced, serializer="json")
     assert (frec.runner_input_partition, frec.runner_input_offset) == (2, 907)
     assert frec.cumulative_distance_m == 12345.5

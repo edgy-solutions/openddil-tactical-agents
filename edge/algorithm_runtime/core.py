@@ -17,6 +17,7 @@ from typing import Callable
 from openddil.telemetry.v1 import telemetry_pb2 as pb
 
 from algorithm_runtime import outputs, roles
+from algorithm_runtime.contract import COUNTS_KEY
 from algorithm_runtime.declaration import Declaration, config_hash
 
 log = logging.getLogger("algorithm_runtime")
@@ -87,6 +88,23 @@ def _stamp_hash(unit, decl: Declaration) -> str:
     return h
 
 
+def _take_counts(decl: Declaration, asset_id: str, counts, counters: Counter) -> None:
+    """Add a step's counts (contract.COUNTS_KEY) to `counters` as unit.<name>.
+
+    Prefixed so a unit's count can never be read as one of the core's own. All
+    or nothing: a mapping that is not {non-empty str: int > 0} adds no count
+    and is counted `counts_refused` once."""
+    if counts is None:
+        return
+    if not (isinstance(counts, dict) and all(
+            isinstance(k, str) and k and type(v) is int and v > 0 for k, v in counts.items())):
+        log.warning("%s: counts refused for asset %s: %r", decl.unit, asset_id, counts)
+        counters["counts_refused"] += 1
+        return
+    for name, n in counts.items():
+        counters[f"unit.{name}"] += n
+
+
 def process_one(unit, decl: Declaration, raw: bytes, state: dict | None,
                 record_time_ns: int | None = None, *,
                 window_rollup: Callable[[str], object] | None = None,
@@ -138,8 +156,10 @@ def process_one(unit, decl: Declaration, raw: bytes, state: dict | None,
             return None, [], counters
 
         extracted = roles.extract(evt, {r.role for r in decl.roles})
-        if extracted.pop("sample_time_fallback", False):
+        fallback = extracted.pop("sample_time_fallback", False)
+        if fallback:
             counters["sample_time_fallback"] += 1
+        extracted["sample_time_fallback"] = fallback
         for _role in extracted.pop("role_unconvertible", ()):
             counters["role_unconvertible"] += 1
     if record_time_ns is not None:
@@ -173,7 +193,8 @@ def process_one(unit, decl: Declaration, raw: bytes, state: dict | None,
     stamp = _stamp_hash(unit, decl)
     tier = os.environ["OPENDDIL_EDGE_ID"]
     declared = {o.kind: o for o in decl.outputs}
-    result = result or {}
+    result = dict(result or {})
+    _take_counts(decl, asset_id, result.pop(COUNTS_KEY, None), counters)
     # Declaration order, so a unit's outputs go out in the order its YAML names
     # them; a kind the declaration lacks is refused below, after the rest.
     order = [o.kind for o in decl.outputs if o.kind in result] + [k for k in result if k not in declared]

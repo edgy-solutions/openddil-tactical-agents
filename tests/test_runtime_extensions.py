@@ -16,7 +16,7 @@ from jsonschema import Draft202012Validator
 from openddil.telemetry.v1 import telemetry_pb2 as pb
 
 from algorithm_runtime import declaration as d
-from algorithm_runtime import outputs, roles, runner
+from algorithm_runtime import core, outputs, roles, runner
 from algorithm_runtime.contract import Unit
 from test_ports_runtime import event
 
@@ -319,6 +319,30 @@ def test_outputs_go_out_in_declaration_order_whatever_order_the_unit_returned_th
     w = runner.Wiring(Rev(d.resolve_params(dc, None)), dc, lambda _a: None, {})
     _, sends = w.process(raw(launcher=True), 0, None)
     assert [s[0] for s in sends] == ["telemetry-latest-state", "tactical-events"]
+
+
+@pytest.mark.parametrize("counts", [{"x": 0}, {"x": 1.0}, {"": 1}, {"x": True}, ["x"]])
+def test_malformed_counts_are_refused_whole_and_the_outputs_still_go(counts, monkeypatch):
+    monkeypatch.setenv("OPENDDIL_EDGE_ID", "edge-tst")
+
+    class Counting(Toy):
+        def step(self, sample, state):
+            return dict(super().step(sample, state), counts=counts)
+    dc = decl()
+    _, sends, counters = core.process_one(Counting(d.resolve_params(dc, None)), dc, raw(launcher=True), None)
+    assert counters["counts_refused"] == 1 and not any(k.startswith("unit.") for k in counters)
+    assert [s[0] for s in sends] == ["telemetry-latest-state", "tactical-events"]
+
+
+def test_counts_are_added_under_the_unit_prefix(monkeypatch):
+    monkeypatch.setenv("OPENDDIL_EDGE_ID", "edge-tst")
+
+    class Counting(Toy):
+        def step(self, sample, state):
+            return dict(super().step(sample, state), counts={"step_failed": 2})
+    dc = decl()
+    _, _, counters = core.process_one(Counting(d.resolve_params(dc, None)), dc, raw(launcher=True), None)
+    assert counters["unit.step_failed"] == 2 and "step_failed" not in counters
 
 
 # --- legacy env ----------------------------------------------------------------------------------------------
