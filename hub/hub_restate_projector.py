@@ -100,7 +100,9 @@ async def project_alert(ctx: Context, cloudevent_bytes: bytes):
     }
 
     # Use a Restate side-effect to execute the database transaction.
-    # NOTE: ctx.run ensures exactly-once UI alerts even if Postgres temporarily disconnects.
+    # NOTE: ctx.run journals the insert: once it has succeeded, a retry of this
+    # invocation does not run it again. That covers a crash or a Postgres outage,
+    # not an event delivered twice (delivery is at least once).
     # If the database is down, the side-effect will fail, and Restate will automatically
     # and durably retry the execution of this specific side-effect until it succeeds,
     # without re-running any prior logic.
