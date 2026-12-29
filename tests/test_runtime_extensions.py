@@ -16,7 +16,7 @@ from jsonschema import Draft202012Validator
 from openddil.telemetry.v1 import telemetry_pb2 as pb
 
 from algorithm_runtime import declaration as d
-from algorithm_runtime import outputs, roles, runner
+from algorithm_runtime import core, outputs, roles, runner
 from algorithm_runtime.contract import Unit
 from test_ports_runtime import event
 
@@ -139,12 +139,20 @@ def test_posture_roles_are_not_extracted_unless_named():
 
 
 # --- the string state type ------------------------------------------------------------
+def _without_fence(value: bytes) -> bytes:
+    """The record's bytes with the runner's two fence fields (null when unset,
+    placed after the declared fields) taken out: what the retired record wrote."""
+    for name in runner.FENCE_FIELDS:
+        value = value.replace(b'"%s":null,' % name.encode(), b"")
+    return value
+
+
 def test_generated_record_is_byte_identical_to_the_retired_state_record():
     cls = runner.make_record_class(decl())
-    assert cls().dumps() == OLD_DEFAULT
+    assert _without_fence(cls().dumps()) == OLD_DEFAULT
     filled = cls(last_temp_k=1.5, posture="moving", posture_since=12.5, motion="moving", motion_since=3.0)
-    assert filled.dumps() == OLD_FILLED
-    assert cls.loads(OLD_FILLED, serializer="json").dumps() == OLD_FILLED
+    assert _without_fence(filled.dumps()) == OLD_FILLED
+    assert _without_fence(cls.loads(OLD_FILLED, serializer="json").dumps()) == OLD_FILLED
 
 
 def test_record_leaves_the_memory_field_out():
@@ -311,6 +319,30 @@ def test_outputs_go_out_in_declaration_order_whatever_order_the_unit_returned_th
     w = runner.Wiring(Rev(d.resolve_params(dc, None)), dc, lambda _a: None, {})
     _, sends = w.process(raw(launcher=True), 0, None)
     assert [s[0] for s in sends] == ["telemetry-latest-state", "tactical-events"]
+
+
+@pytest.mark.parametrize("counts", [{"x": 0}, {"x": 1.0}, {"": 1}, {"x": True}, ["x"]])
+def test_malformed_counts_are_refused_whole_and_the_outputs_still_go(counts, monkeypatch):
+    monkeypatch.setenv("OPENDDIL_EDGE_ID", "edge-tst")
+
+    class Counting(Toy):
+        def step(self, sample, state):
+            return dict(super().step(sample, state), counts=counts)
+    dc = decl()
+    _, sends, counters = core.process_one(Counting(d.resolve_params(dc, None)), dc, raw(launcher=True), None)
+    assert counters["counts_refused"] == 1 and not any(k.startswith("unit.") for k in counters)
+    assert [s[0] for s in sends] == ["telemetry-latest-state", "tactical-events"]
+
+
+def test_counts_are_added_under_the_unit_prefix(monkeypatch):
+    monkeypatch.setenv("OPENDDIL_EDGE_ID", "edge-tst")
+
+    class Counting(Toy):
+        def step(self, sample, state):
+            return dict(super().step(sample, state), counts={"step_failed": 2})
+    dc = decl()
+    _, _, counters = core.process_one(Counting(d.resolve_params(dc, None)), dc, raw(launcher=True), None)
+    assert counters["unit.step_failed"] == 2 and "step_failed" not in counters
 
 
 # --- legacy env ----------------------------------------------------------------------------------------------

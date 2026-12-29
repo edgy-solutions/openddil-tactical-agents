@@ -243,3 +243,136 @@ def test_no_per_field_provenance_entries_in_phase_5():
 def test_unit_payload_has_no_value_provenance():
     u, s = fresh(cumulative_distance_m=1000.0)
     assert "value_provenance" not in u.derive(s)
+
+
+# --- resends, late samples and samples with no time of their own ---------------
+S = 1_000_000_000  # one second, in ns
+CLOCK = 1_900_000_000 * S  # a wall clock far ahead of the source's own
+
+
+def step(unit, state, ecef, t, fallback=False):
+    return unit.step({"position_ecef_m": ecef, "sample_time_ns": t, "sample_time_fallback": fallback}, state)
+
+
+def test_resend_after_a_later_sample_adds_no_distance():
+    """A sender's resend sits at a new offset, so only the unit can stop it.
+    Without the check this reads 400 m: back to the old position and forward."""
+    u, s = fresh()
+    observe(u, s, (0.0, 0.0, 0.0), t=1 * S)
+    observe(u, s, (100.0, 0.0, 0.0), t=2 * S)
+    observe(u, s, (0.0, 0.0, 0.0), t=1 * S)  # the first sample, sent again
+    observe(u, s, (200.0, 0.0, 0.0), t=3 * S)
+    assert math.isclose(s["cumulative_distance_m"], 200.0)
+    assert last_ecef(s) == (200.0, 0.0, 0.0)
+
+
+def test_stretch_delivered_again_equals_one_pass():
+    track = [((100.0 * i, 10.0 * i, 0.0), 1.0 + i, -2.0 * i, (i + 1) * S) for i in range(7)]
+    u, once = fresh()
+    for ecef, pitch, roll, t in track:
+        observe(u, once, ecef, pitch, roll, t)
+    u, again = fresh()
+    for ecef, pitch, roll, t in track[:6] + track[2:6] + track[6:]:
+        observe(u, again, ecef, pitch, roll, t)
+    assert again == once
+    assert once["terrain_integral_deg_km"] > 0.0
+
+
+def test_sample_at_a_counted_time_is_left_out_and_counted():
+    u, s = fresh()
+    observe(u, s, (0.0, 0.0, 0.0), 1.0, 1.0, 1 * S)
+    observe(u, s, (100.0, 0.0, 0.0), 1.0, 1.0, 2 * S)
+    before = dict(s)
+    out = u.step({"position_ecef_m": (150.0, 0.0, 0.0), "pitch_deg": 9.0, "roll_deg": 9.0,
+                  "sample_time_ns": 2 * S}, s)
+    assert s == before
+    assert out["counts"] == {"sample_already_counted": 1}
+
+
+def test_late_new_sample_is_folded_the_original_way():
+    """Its time was never counted, so it is new: dropping it would read wear
+    low. It is folded out of order, as the original engine folded it, and
+    the window keeps its later end."""
+    u, s = fresh()
+    observe(u, s, (0.0, 0.0, 0.0), 1.0, 1.0, 5 * S)
+    observe(u, s, (100.0, 0.0, 0.0), 2.0, 2.0, 6 * S)
+    out = u.step({"position_ecef_m": (-500.0, 40.0, 0.0), "sample_time_ns": 3 * S}, s)
+    assert math.isclose(s["cumulative_distance_m"], 100.0 + math.hypot(600.0, 40.0))
+    assert last_ecef(s) == (-500.0, 40.0, 0.0)
+    assert (s["observed_time_first_ns"], s["observed_time_last_ns"]) == (5 * S, 6 * S)
+    assert "counts" not in out
+
+
+def test_the_list_is_bounded_and_a_resend_further_back_is_folded_again():
+    """Pinned as a limit: only the last `resend_memory_samples` times are kept."""
+    u, decl = make_wear(dict(SMALL, resend_memory_samples=2))
+    s = core.default_state(decl)
+    for i in range(1, 5):
+        observe(u, s, (100.0 * i, 0.0, 0.0), t=i * S)
+    assert s["counted_times"] == f"{3 * S},{4 * S}"
+    observe(u, s, (100.0, 0.0, 0.0), t=1 * S)  # resent, but no longer in the list
+    assert math.isclose(s["cumulative_distance_m"], 600.0)
+
+
+def test_first_sample_is_folded_at_any_time():
+    u, s = fresh()
+    observe(u, s, (5.0, 0.0, 0.0), t=0)
+    assert last_ecef(s) == (5.0, 0.0, 0.0)
+    assert s["observed_time_first_ns"] == 0 and s["observed_time_last_ns"] == 0
+
+
+def test_a_sample_with_no_time_of_its_own_never_moves_the_window():
+    """Its time is the wall clock. It is folded for distance, skips the check,
+    and is counted; the source's own later samples still fold."""
+    u, s = fresh()
+    step(u, s, (0.0, 0.0, 0.0), 10 * S)
+    out = step(u, s, (10.0, 0.0, 0.0), CLOCK, fallback=True)
+    assert out["counts"] == {"sample_time_unverifiable": 1}
+    assert s["counted_times"] == str(10 * S)
+    step(u, s, (20.0, 0.0, 0.0), 11 * S)
+    step(u, s, (30.0, 0.0, 0.0), 12 * S)
+    assert math.isclose(s["cumulative_distance_m"], 30.0)
+    assert (s["observed_time_first_ns"], s["observed_time_last_ns"]) == (10 * S, 12 * S)
+
+
+def test_samples_with_no_time_first_leave_the_window_to_the_first_real_time():
+    u, s = fresh()
+    step(u, s, (0.0, 0.0, 0.0), CLOCK, fallback=True)
+    step(u, s, (10.0, 0.0, 0.0), CLOCK + S, fallback=True)
+    assert (s["observed_time_first_ns"], s["observed_time_last_ns"]) == (0, 0)
+    step(u, s, (20.0, 0.0, 0.0), 7 * S)
+    step(u, s, (30.0, 0.0, 0.0), 9 * S)
+    assert math.isclose(s["cumulative_distance_m"], 30.0)
+    assert (s["observed_time_first_ns"], s["observed_time_last_ns"]) == (7 * S, 9 * S)
+
+
+def test_left_out_sample_still_sends_the_unchanged_sustainment():
+    u, s = fresh()
+    u.step({"position_ecef_m": (0.0, 0.0, 0.0), "sample_time_ns": 1 * S}, s)
+    first = u.step({"position_ecef_m": (100.0, 0.0, 0.0), "sample_time_ns": 2 * S}, s)
+    again = u.step({"position_ecef_m": (0.0, 0.0, 0.0), "sample_time_ns": 1 * S}, s)
+    assert again["sustainment"] == first["sustainment"]
+    assert "counts" not in first
+
+
+def _event(asset, x, t_ns=None):
+    evt = pb.EntityTelemetryEvent()
+    evt.asset.asset_id = asset
+    pos = evt.kinematics.position
+    pos.ecef.x.value, pos.ecef.y.value, pos.ecef.z.value = x, 0.0, 0.0
+    if t_ns is not None:
+        pos.valid_at.FromNanoseconds(t_ns)
+    return evt.SerializeToString()
+
+
+def test_the_core_counts_what_the_unit_did_and_never_sends_the_counts(monkeypatch):
+    monkeypatch.setenv("OPENDDIL_EDGE_ID", "edge-tst")
+    u, decl = make_wear(SMALL)
+    state, sends, c = core.process_one(u, decl, _event("a-1", 0.0, 1 * S), None)
+    assert not c and len(sends) == 1
+    state, sends, c = core.process_one(u, decl, _event("a-1", 0.0, 1 * S), state)
+    assert c == {"unit.sample_already_counted": 1} and len(sends) == 1
+    state, sends, c = core.process_one(u, decl, _event("a-1", 50.0), state)
+    assert c == {"sample_time_fallback": 1, "unit.sample_time_unverifiable": 1} and len(sends) == 1
+    assert state["observed_time_last_ns"] == 1 * S
+    assert [topic for topic, _k, _m in sends] == ["derived-sustainment"]

@@ -22,7 +22,7 @@ Emit-side unit contract (ADR-0013), unchanged:
 """
 from __future__ import annotations
 
-from algorithm_runtime.contract import Unit
+from algorithm_runtime.contract import COUNTS_KEY, Unit
 
 _NS_PER_HOUR = 3_600_000_000_000.0
 
@@ -37,15 +37,56 @@ def _percent_remaining(consumed: float, total: float) -> float:
 
 class Wear(Unit):
     def step(self, sample, state):
-        self.observe(sample, state)
-        return {"sustainment": self.derive(state)}
+        counts = self.observe(sample, state)
+        out = {"sustainment": self.derive(state)}
+        if counts:
+            out[COUNTS_KEY] = counts
+        return out
 
     # -- accumulation -----------------------------------------------------
     def observe(self, sample, state):
-        """Fold one kinematic observation into the accumulators, in place.
+        """Fold one kinematic observation into the accumulators, in place;
+        return the counts for what was done with it, or None.
 
-        No out-of-order replay protection: that is an explicit non-goal of
-        the mechanism demonstration (scripted scenarios, monotonic time)."""
+        Redelivered records (at-least-once) are fenced by input offset in the
+        runner before this method is called. A sender's resend is the same
+        event again at a new broker offset, so that fence cannot catch it,
+        and folding it after a later sample would add the segment back to its
+        old position and forward again, distance that was never driven. Each asset therefore
+        keeps the times of the last `resend_memory_samples` samples it
+        folded, in `counted_times`. A sample whose time is among them is a
+        resend: nothing moves, and it is counted `sample_already_counted`. A
+        late sample whose time is not among them is new and is folded the
+        original way, out of order and all.
+
+        A sample with no time of its own (the event's time was unset and the
+        runtime read the wall clock) cannot be checked: it skips the list,
+        is folded for distance and terrain, never moves the time window or
+        the list, and is counted `sample_time_unverifiable`."""
+        if sample.get("sample_time_fallback", False):
+            first = state["observed_time_first_ns"]
+            last = state["observed_time_last_ns"]
+            self._fold(sample, state)
+            state["observed_time_first_ns"] = first
+            state["observed_time_last_ns"] = last
+            return {"sample_time_unverifiable": 1}
+
+        key = str(sample["sample_time_ns"])
+        counted = state["counted_times"].split(",") if state["counted_times"] else []
+        if key in counted:
+            return {"sample_already_counted": 1}
+        if not counted and state["last_ecef_x"] is not None and state["observed_time_last_ns"] == 0:
+            # A position is held but no time ever was: every sample before
+            # this one had no time of its own. The window starts here.
+            state["observed_time_first_ns"] = sample["sample_time_ns"]
+            state["observed_time_last_ns"] = sample["sample_time_ns"]
+        self._fold(sample, state)
+        counted.append(key)
+        state["counted_times"] = ",".join(counted[-int(self.params["resend_memory_samples"]):])
+        return None
+
+    def _fold(self, sample, state):
+        """The original engine's fold of one sample, operation for operation."""
         ecef = sample["position_ecef_m"]
         pitch_deg = sample.get("pitch_deg")
         roll_deg = sample.get("roll_deg")

@@ -6,6 +6,12 @@ mutates that key's declared state in place, and returns the outputs it wants
 sent (output kind -> payload dict) or None. There are no other hooks: no
 window callback, no startup or shutdown, no access to the broker or the table.
 
+One key of the returned mapping is not an output: `COUNTS_KEY` ("counts")
+maps counter names to positive ints, which the core adds to its counters as
+`unit.<name>` and never sends. It is how a unit says what it did with a sample
+it chose not to fold; a malformed one is refused whole and counted
+`counts_refused`.
+
 Network guarantee, and its limits. Units may import only the allowlist in
 `guard.py` (`__future__`, `math`, `dataclasses`, `typing` and this module),
 checked statically over the unit's source at load. The tests also run units
@@ -19,6 +25,9 @@ from __future__ import annotations
 
 from collections import deque
 from typing import Mapping
+
+# The reserved key of a step's result that carries counts, not an output.
+COUNTS_KEY = "counts"
 
 # The fixed role vocabulary: what a declaration may name as an input. Code
 # defines it so a typo in a declaration is a refusal, not a silently empty
@@ -36,6 +45,10 @@ ROLES: dict[str, str] = {
     # the runner (the Faust message time) or the replay (the recording line's
     # ts_ms). It is not read from the event, and is present only when given.
     "record_time_ns": "int",
+    # True when the event had no sample time of its own (valid_at at or before
+    # the epoch) and `sample_time_ns` is the wall clock read at extraction;
+    # always present when named, protobuf inputs only.
+    "sample_time_fallback": "bool",
     # Sustainment, from the event's own quantities (host side, through pint).
     # A quantity is (magnitude, unit) with unit = str(pint units), and is
     # absent when the source left it unset or stated a unit pint cannot read.

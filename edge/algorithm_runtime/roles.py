@@ -145,7 +145,8 @@ def extract(evt: pb.EntityTelemetryEvent, wanted=None) -> dict:
     empty unit means the field was never set and the role is absent. A
     `valid_at` at or before the epoch falls back to the wall clock, and the
     sample then carries `sample_time_fallback` so the runner can count it;
-    that flag is not a role units see.
+    the core passes it on as the `sample_time_fallback` role to a unit that
+    names it.
 
     A temperature is absent when the source left it unset (the same test the
     original detection path used, `from_proto` returning None). One whose unit

@@ -29,7 +29,7 @@
             "additionalProperties": false,
             "required": ["role"],
             "properties": {
-              "role": {"enum": ["position_ecef_m", "pitch_deg", "roll_deg", "sample_time_ns", "component_temp_k", "ambient_temp_k", "record_time_ns", "fuel_remaining", "consumables", "wear_hours", "wear_rul", "active_fault_codes", "deploy_signal", "speed_mps", "sample_time_s", "observed_at_s", "elements", "element_values", "observed_at_ns", "profile_name", "operational", "envelope_labels", "platform_variant"]},
+              "role": {"enum": ["position_ecef_m", "pitch_deg", "roll_deg", "sample_time_ns", "component_temp_k", "ambient_temp_k", "record_time_ns", "sample_time_fallback", "fuel_remaining", "consumables", "wear_hours", "wear_rul", "active_fault_codes", "deploy_signal", "speed_mps", "sample_time_s", "observed_at_s", "elements", "element_values", "observed_at_ns", "profile_name", "operational", "envelope_labels", "platform_variant"]},
               "required": {"type": "boolean"}
             }
           }

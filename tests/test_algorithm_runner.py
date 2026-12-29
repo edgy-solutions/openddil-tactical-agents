@@ -191,28 +191,44 @@ def test_thermal_params_arrive_through_the_params_json(env, caplog):
 
 
 # --- the generated state record -----------------------------------------------
-def test_changelog_value_loads_into_the_generated_class_and_dumps_byte_identical():
+def test_changelog_value_loads_into_the_generated_class_and_dumps_with_only_the_added_fields():
+    """The original's value loads; `counted_times` and the runner's input
+    fence, which it never had, load empty, and are the only difference when it
+    is written back."""
     cls = runner.make_record_class(wear_decl())
     rec = cls.loads(CHANGELOG_VALUE, serializer="json")
     assert isinstance(rec, cls)
     assert (rec.cumulative_distance_m, rec.rounds_fired, rec.last_ecef_y, rec.last_roll_deg) == (
         12345.5, 3, -2.5, None)
-    assert rec.dumps() == CHANGELOG_VALUE
+    assert rec.counted_times == ""
+    # A value written before the fence existed loads with no fence.
+    assert (rec.runner_input_partition, rec.runner_input_offset) == (None, None)
+    assert rec.dumps() == CHANGELOG_VALUE.replace(
+        b',"__faust"', b',"counted_times":"","runner_input_partition":null,"runner_input_offset":null,"__faust"')
+    # A value that carries the fence round-trips byte for byte.
+    fenced = CHANGELOG_VALUE.replace(
+        b'"__faust"', b'"counted_times":"","runner_input_partition":2,"runner_input_offset":907,"__faust"')
+    frec = cls.loads(fenced, serializer="json")
+    assert (frec.runner_input_partition, frec.runner_input_offset) == (2, 907)
+    assert frec.cumulative_distance_m == 12345.5
+    assert frec.dumps() == fenced
 
 
 def test_thermal_record_has_its_own_namespace_and_defaults():
     decl = thermal_decl()
     cls = runner.make_record_class(decl)
     assert cls().dumps() == (
-        b'{"last_temp_k":0.0,"temp_ewma_k":0.0,"__faust":{"ns":"thermal.unit._ThermalRunawayRecord"}}')
+        b'{"last_temp_k":0.0,"temp_ewma_k":0.0,"runner_input_partition":null,"runner_input_offset":null,"__faust":{"ns":"thermal.unit._ThermalRunawayRecord"}}')
     assert decl.state_record_namespace != wear_decl().state_record_namespace
 
 
 def test_generated_class_fields_follow_the_declaration_in_order():
     decl = wear_decl()
     cls = runner.make_record_class(decl)
-    assert list(json.loads(cls().dumps()))[:-1] == [f.name for f in decl.state_fields]
+    declared = [f.name for f in decl.state_fields]
+    assert list(json.loads(cls().dumps()))[:-1] == declared + ["runner_input_partition", "runner_input_offset"]
     assert cls().last_ecef_x is None and cls().cumulative_distance_m == 0.0
+    assert cls().runner_input_partition is None and cls().runner_input_offset is None
 
 
 # --- the runner refuses what it cannot honour ----------------------------------

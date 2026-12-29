@@ -11,6 +11,7 @@ import gzip
 import json
 import math
 import random
+import re
 import socket
 import types
 import tracemalloc
@@ -53,6 +54,7 @@ class Recording:
     def __init__(self, n=300, n_assets=5, snap_at=150, seed=7, valid_k=None, zero_valid=(), lead=OVERLAP):
         self.n, self.snap_at, self.start = n, snap_at, snap_at - lead
         self.ns = "prognostics.agent._AccumulatorRecord"
+        self.fence = False      # changelog values carry the runner's input fence, as production's do
         rng = random.Random(seed)
         self.assets = [f"asset-{i}" for i in range(n_assets)]
         seq = [rng.choice(self.assets) for _ in range(n)]
@@ -71,7 +73,13 @@ class Recording:
             track_life_total_km=float(p["track_life_total_km"]),
             engine_life_total_hours=float(p["engine_life_total_hours"]),
             barrel_life_total_rounds=int(p["barrel_life_total_rounds"]),
-            terrain_total_deg_km=float(p["terrain_total_deg_km"])), {})
+            terrain_total_deg_km=float(p["terrain_total_deg_km"])), {}, p["resend_memory_samples"])
+
+        def states():
+            # As the unit writes them: the oracle keeps its list of counted
+            # times aside, and it goes back in under the unit's field.
+            return {x: {**json_state(r), "counted_times": ",".join(map(str, oracle.counted.get(x, [])))}
+                    for x, r in oracle.table.items()}
         self.raw_rows, self.rec_rows = [], []
         self.early_states = self.snap_states = self.end_states = None
         for i, a in enumerate(seq):
@@ -99,17 +107,18 @@ class Recording:
             raw = evt.SerializeToString()
             _asset, _rec, out, _src = oracle.feed(raw)
             if i == snap_at // 2:
-                self.early_states = {x: json_state(r) for x, r in oracle.table.items()}
+                self.early_states = states()
             if i == snap_at - 1:  # the snapshot is the state after record snap_at - 1
-                self.snap_states = {x: json_state(r) for x, r in oracle.table.items()}
+                self.snap_states = states()
             if i >= self.start:
                 self.raw_rows.append((5000 + i, 1000 + i, a.encode(), raw))
                 self.rec_rows.append((7000 + i, 2000 + i, a.encode(), out.SerializeToString()))
-        self.end_states = {x: json_state(r) for x, r in oracle.table.items()}
+        self.end_states = states()
 
     def _log(self, early, states, base):
         def row(offset, asset, state):
-            value = b"" if state is None else json.dumps({**state, "__faust": {"ns": self.ns}}).encode()
+            fence = {"runner_input_partition": 0, "runner_input_offset": 5000 + offset} if self.fence else {}
+            value = b"" if state is None else json.dumps({**state, **fence, "__faust": {"ns": self.ns}}).encode()
             return offset, offset, json.dumps(asset).encode(), value
         rows = [row(base, "ghost", early.get("asset-0"))]       # a key that is later deleted
         rows += [row(base + 1 + i, a, early[a]) for i, a in enumerate(sorted(early))]
@@ -166,6 +175,28 @@ def test_clean_recording_has_no_differences(tmp_path):
     assert (r.replay_only, r.recorded_only, r.stamp_failures, r.fallback_rows) == (0, 0, 0, 0)
     assert r.end_state == {"equal": 5, "different": 0, "missing": 0, "new": 0, "excluded": 0}
     assert r.topics == {"raw-sensor-stream": rec.n - rec.start, "derived-sustainment": rec.n - rec.start}
+
+
+def test_a_snapshot_whose_records_carry_the_input_fence_replays_the_same(tmp_path):
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "fenced").mkdir()
+    plain = run_api(Recording().write(tmp_path / "plain"))
+    fenced_rec = Recording()
+    fenced_rec.fence = True
+    fenced = run_api(fenced_rec.write(tmp_path / "fenced"))
+    assert fenced.different == 0 and fenced.compared == plain.compared > 0
+    assert fenced.snapshot_assets == plain.snapshot_assets
+    assert fenced.end_state == plain.end_state
+
+
+def test_a_fence_field_that_is_not_an_integer_is_refused(tmp_path):
+    rec = Recording()
+    rec.fence = True
+    rows = rec._log(rec.early_states, rec.snap_states, 100)
+    bad = [(o, t, k, re.sub(rb'("runner_input_offset": )(\d+)', rb'\1"\2"', v)) for o, t, k, v in rows]
+    rec._log = lambda *a, **k: bad
+    with pytest.raises(replay.ReplayInputError, match="runner_input_offset"):
+        run_api(rec.write(tmp_path))
 
 
 def test_callsign_cleared_mid_recording_is_not_a_difference(tmp_path):
@@ -283,3 +314,17 @@ def test_memory_stays_bounded_on_200k_records(tmp_path):
     print(f"peak_tracemalloc_mb={peak / 1e6:.1f}")
     assert r.different == 0 and r.compared > 150_000 and r.aligned == 20
     assert peak < 50 * 1024 * 1024
+
+
+def test_a_snapshot_written_before_counted_times_loads_with_it_empty(tmp_path):
+    _unit, decl = make_wear({})
+    old_value = json.dumps({"cumulative_distance_m": 5.0, "observed_time_first_ns": 1,
+                            "observed_time_last_ns": 2, "terrain_integral_deg_km": 0.0, "rounds_fired": 0,
+                            "last_ecef_x": 1.0, "last_ecef_y": 2.0, "last_ecef_z": 3.0,
+                            "last_pitch_deg": None, "last_roll_deg": None,
+                            "__faust": {"ns": decl.state_record_namespace}}).encode()
+    path = tmp_path / "snapshot.100-100.gz"
+    with gzip.open(path, "wb") as fh:
+        fh.write(b" ".join([b"100", b"100", b64(json.dumps("a-1").encode()), b64(old_value)]) + b"\n")
+    state = replay.load_snapshot([path], decl)["a-1"]
+    assert state["counted_times"] == "" and state["cumulative_distance_m"] == 5.0

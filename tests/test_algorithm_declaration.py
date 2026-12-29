@@ -119,12 +119,20 @@ def test_missing_required_top_level_keys_are_refused():
             d.validate(mutated(_del([key])))
 
 
+@pytest.mark.parametrize("name", ["runner_input_partition", "runner_input_offset"])
+def test_a_state_field_named_like_a_runner_fence_field_is_refused(name):
+    doc = mutated(_set(["state", "fields", name], {"type": "integer", "default": 0}))
+    with pytest.raises(d.DeclarationError, match=f"state.fields.{name}.*reserved"):
+        d.validate(doc)
+
+
 # --- parameter resolution ------------------------------------------------------
 def test_defaults_resolve_to_the_original_values():
     p = d.resolve_params(wear_decl(), None)
     assert p == {"track_life_total_km": 5000.0, "engine_life_total_hours": 5000.0,
                  "barrel_life_total_rounds": 1000, "terrain_total_deg_km": 100000.0,
-                 "critical_fraction": 1.0, "service_due_fraction": 0.9, "degraded_fraction": 0.5}
+                 "critical_fraction": 1.0, "service_due_fraction": 0.9, "degraded_fraction": 0.5,
+                 "resend_memory_samples": 32}  # the one the original never had
     assert isinstance(p["track_life_total_km"], float)
     assert isinstance(p["barrel_life_total_rounds"], int)
 

@@ -12,6 +12,7 @@ inputs:
     - {role: pitch_deg}
     - {role: roll_deg}
     - {role: sample_time_ns, required: true}
+    - {role: sample_time_fallback}
 params:                            # every tunable constant; defaults = the original engine's values
   track_life_total_km:          {type: number,  default: 5000,   minimum: 0, unit: km}
   engine_life_total_hours:      {type: number,  default: 5000,   minimum: 0, unit: h}
@@ -20,6 +21,9 @@ params:                            # every tunable constant; defaults = the orig
   critical_fraction:            {type: number,  default: 1.0,    minimum: 0}
   service_due_fraction:         {type: number,  default: 0.9,    minimum: 0}
   degraded_fraction:            {type: number,  default: 0.5,    minimum: 0}
+  # How many of an asset's last folded sample times are kept to tell a resend
+  # from a new sample; a resend further back than this is folded again.
+  resend_memory_samples:        {type: integer, default: 32,     minimum: 1, unit: "1"}
 state:
   table: prognostics_accumulators
   partitions: 1
@@ -37,6 +41,9 @@ state:
     last_ecef_z:             {type: number,  nullable: true, default: null}
     last_pitch_deg:          {type: number,  nullable: true, default: null}
     last_roll_deg:           {type: number,  nullable: true, default: null}
+    # Added after the original record: the last folded sample times, comma
+    # separated. A changelog value written before it loads with "".
+    counted_times:           {type: string,  default: ""}
 outputs:
   - kind: sustainment              # EntityTelemetryEvent.sustainment
     topic: derived-sustainment
