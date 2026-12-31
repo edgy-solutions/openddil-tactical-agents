@@ -349,7 +349,12 @@ id, no label, no other fact about the contributors left out.
   chart branch `feat/region-withheld-tally-topic` (chart draft #54). That
   branch is not on the chart's default branch yet, so a chart from the
   default branch does not create the topic. Nation mode sends no tally and
-  needs no such topic. What a send to a missing topic does: not measured.
+  needs no such topic. If the topic is missing, faust does not create it;
+  each tally send then waits at most `REGIONAL_TALLY_SEND_TIMEOUT_S` (5 s
+  unless set) and is counted as not sent (stream `tally`, cause
+  `send_timed_out`, in the log), while the rollup rows still go out and the
+  sweeps go on. Without the bound a send would wait for faust's
+  producer_request_timeout (20 minutes by default) and stop the sweep.
 
 ## Topic configuration (set in the redpanda-init bootstrap, NOT here)
 

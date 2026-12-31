@@ -39,6 +39,7 @@ follow-up #11's sustainment-data test fixtures.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -125,6 +126,7 @@ _OPERATIONAL_STATUS_COLUMN = {
 
 _TOP_FACTORS_N = int(os.getenv("REGIONAL_TOP_FACTORS_N", "10"))
 _HEARTBEAT_S = float(os.getenv("REGIONAL_HEARTBEAT_INTERVAL_S", "30"))
+_TALLY_SEND_TIMEOUT_S = float(os.getenv("REGIONAL_TALLY_SEND_TIMEOUT_S", "5"))
 
 # Output topic names. Fixed (not env-tunable): the projector handlers
 # subscribe to these exact names; tunability would require coordinated
@@ -902,6 +904,19 @@ def _tally_reasons(withheld: dict) -> dict:
     return out
 
 
+# A TALLY SEND TO A TOPIC THAT DOES NOT EXIST. Measured with faust-streaming
+# 0.15.6, aiokafka 0.11.0 and Redpanda with auto-create off: faust does not
+# create `region-withheld-tally`, and a send to it does not return. aiokafka
+# polls for the topic's metadata every 100 ms until the producer's request
+# timeout (faust's producer_request_timeout, 1200 s unless set), and only then
+# raises UnknownTopicOrPartitionError, which faust wraps in ProducerSendError.
+# Unbounded, the sweep stalled at the first tally: the other outputs' rows
+# were not sent, no further sweep ran, and nothing was counted for 20
+# minutes. With a known topic the send returns at once (the row is queued),
+# so the bound only cuts a send that is waiting on metadata or on a full
+# buffer. A send cut off is counted under stream "tally", cause
+# "send_timed_out", in _ROWS_NOT_SENT and logged by _row_not_sent; the sweep
+# goes on. Only the tally is bounded, not the class or retirement rows.
 async def _emit_tally(*, region_id: str, output: str, withheld: dict,
                       now_ts: Timestamp, out) -> None:
     """Send one output's withheld tally: counts by reason and nothing else.
@@ -917,10 +932,17 @@ async def _emit_tally(*, region_id: str, output: str, withheld: dict,
     _stamp_provenance(msg.provenance, region_id, now_ts)
     rollup = tally_pb.RegionRollup.Name(msg.rollup)[len("REGION_ROLLUP_"):].lower()
     _TALLY_SENT.add((region_id, output))
-    await _send_row(out, region_id=region_id, stream="tally", cls=rollup,
-                    value=msg.SerializeToString(),
-                    entries=len(msg.withheld_by_reason),
-                    key=msg.region_id + "|" + rollup)
+    value = msg.SerializeToString()
+    entries = len(msg.withheld_by_reason)
+    try:
+        await asyncio.wait_for(
+            _send_row(out, region_id=region_id, stream="tally", cls=rollup,
+                      value=value, entries=entries,
+                      key=msg.region_id + "|" + rollup),
+            timeout=_TALLY_SEND_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        _row_not_sent(region_id, "tally", rollup, len(value), entries,
+                      "send_timed_out")
 
 
 def _row_not_sent(region_id: str, stream: str, cls: str, size: int,
