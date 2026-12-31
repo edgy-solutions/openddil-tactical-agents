@@ -109,8 +109,10 @@ def _refuse_unrunnable(loaded: list) -> None:
                 f"{var}={limit:g}: enable fewer units, or raise the pod's {label} limit")
 
 
-FENCE_FIELDS = declaration.RESERVED_STATE_FIELDS   # (input partition, input offset)
+FENCE_FIELDS = declaration.RESERVED_STATE_FIELDS   # (input partition, input offset, sends)
 REPLAYED_COUNTER = "replayed_record_skipped"
+REPLAYED_OUTPUTS_COUNTER = "replayed_outputs_not_resent"
+REPLAYED_OUTPUTS_UNKNOWN_COUNTER = "replayed_outputs_unknown"
 
 
 def make_record_class(decl: declaration.Declaration) -> type:
@@ -124,8 +126,9 @@ def make_record_class(decl: declaration.Declaration) -> type:
         base = {"number": float, "integer": int, "string": str}[f.type]
         annotations[f.name] = (base | None) if f.nullable else base
         body[f.name] = f.default
-    # The runner's input fence, after the declared fields. Nullable with None
-    # so a changelog value written before the fence existed still loads.
+    # The runner's input fence and send count, after the declared fields.
+    # Nullable with None so a changelog value written before they existed
+    # still loads.
     for fence_name in FENCE_FIELDS:
         annotations[fence_name] = int | None
         body[fence_name] = None
@@ -180,19 +183,33 @@ class Wiring:
         at or before that, on the same partition, was already applied (the
         changelog write outran the offset commit before a crash) and is
         skipped: no state change, no sends, counted as `replayed_record_skipped`.
-        The new state carries the new position in the runner's two fields."""
+        The new state carries the new position in the runner's two fence
+        fields, and the number of sends it produced in a third.
+
+        A skipped record's outputs are not resent. The process may have died
+        before sending them (lost) or after (sent); the runner cannot tell.
+        The stored send count is what the record produced the first time, so
+        it is the most that can have been lost: counted as
+        `replayed_outputs_not_resent`, or `replayed_outputs_unknown` when the
+        record predates the count."""
         if state is not None:
             state = dict(state)
             stored = (state.pop(FENCE_FIELDS[0], None), state.pop(FENCE_FIELDS[1], None))
+            stored_sends = state.pop(FENCE_FIELDS[2], None)
         else:
             stored = (None, None)
+            stored_sends = None
         if (self.decl.state_persistence == "durable" and position is not None
                 and stored[0] == position[0] and stored[1] is not None and position[1] <= stored[1]):
-            _count(self.counters, {REPLAYED_COUNTER: 1})
+            if stored_sends is None:
+                _count(self.counters, {REPLAYED_COUNTER: 1, REPLAYED_OUTPUTS_UNKNOWN_COUNTER: 1})
+            else:
+                _count(self.counters, {REPLAYED_COUNTER: 1, REPLAYED_OUTPUTS_COUNTER: stored_sends})
             return None, []
         new_state, sends = self._process(raw, record_time_ns, state)
         if new_state is not None and self.decl.state_persistence == "durable" and position is not None:
-            new_state = {**new_state, FENCE_FIELDS[0]: position[0], FENCE_FIELDS[1]: position[1]}
+            new_state = {**new_state, FENCE_FIELDS[0]: position[0], FENCE_FIELDS[1]: position[1],
+                         FENCE_FIELDS[2]: len(sends)}
         return new_state, sends
 
     def _process(self, raw: bytes, record_time_ns: int | None, state: dict | None):

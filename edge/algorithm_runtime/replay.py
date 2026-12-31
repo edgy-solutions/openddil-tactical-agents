@@ -1074,14 +1074,15 @@ def _measure_stream(raw_paths, decl: Declaration, synth: str | None, seed: int):
 _FENCE_PARTITION = 0
 
 
-def _encoded_len(decl: Declaration, state: dict, offset: int | None = None) -> int:
+def _encoded_len(decl: Declaration, state: dict, offset: int | None = None, sends: int = 0) -> int:
     """Bytes of the state's changelog record: compact JSON, the durable fields
     in declaration order, the runner's input fence (the partition and offset
-    of the last raw record folded in), then the record's namespace, as faust
+    of the last raw record folded in, and the count of sends it produced), then the record's namespace, as faust
     writes it."""
     obj = {f.name: state[f.name] for f in decl.state_fields if f.persistence == "durable"}
     obj[RESERVED_STATE_FIELDS[0]] = None if offset is None else _FENCE_PARTITION
     obj[RESERVED_STATE_FIELDS[1]] = offset
+    obj[RESERVED_STATE_FIELDS[2]] = None if offset is None else sends
     obj["__faust"] = {"ns": decl.state_record_namespace}
     return len(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
 
@@ -1111,6 +1112,7 @@ def measure(unit_dir: Path, decl: Declaration, params: Mapping, raw_paths, env: 
             stream = _measure_stream(raw_paths, decl, synth, synth_seed)
             states: dict[str, dict] = {}
             offsets: dict[str, int] = {}     # the fence: offset of the record that last set each state
+            send_counts: dict[str, int] = {}  # sends that record produced
             counters: Counter = Counter()
             ns_each = array("q")
             read = steps = 0
@@ -1133,6 +1135,7 @@ def measure(unit_dir: Path, decl: Declaration, params: Mapping, raw_paths, env: 
                 if new_state is not None:
                     states[asset_id] = new_state
                     offsets[asset_id] = offset
+                    send_counts[asset_id] = len(_sends)
                 if new_state is not None or c.get("step_failed"):
                     steps += 1
             mem = None
@@ -1141,9 +1144,9 @@ def measure(unit_dir: Path, decl: Declaration, params: Mapping, raw_paths, env: 
                 cur, peak = tracemalloc.get_traced_memory()
                 tracemalloc.stop()
                 mem = (cur, peak)
-            return states, offsets, counters, ns_each, read, steps, first_ts, last_ts, mem
+            return states, offsets, send_counts, counters, ns_each, read, steps, first_ts, last_ts, mem
 
-        states, _offsets, counters, ns_each, read, steps, first_ts, last_ts, _ = one_pass(True)
+        states, _offsets, _sc, counters, ns_each, read, steps, first_ts, last_ts, _ = one_pass(True)
         if steps == 0:
             raise ReplayInputError(
                 f"{decl.unit}: steps_run is 0 over {read} records ({dict(counters)}): "
@@ -1155,13 +1158,13 @@ def measure(unit_dir: Path, decl: Declaration, params: Mapping, raw_paths, env: 
         mean_ns = sum(ns_each) / len(ns_each)
         rate = read / span_s
 
-        states2, offsets2, _c2, _n2, read2, steps2, _f2, _l2, mem = one_pass(False)
+        states2, offsets2, sends2, _c2, _n2, read2, steps2, _f2, _l2, mem = one_pass(False)
         if (read2, steps2) != (read, steps):
             raise ReplayInputError(f"{decl.unit}: the two passes saw different records ({read}/{steps} vs {read2}/{steps2})")
         cur, peak = mem
         assets = len(states2)
         if decl.state_persistence == "durable":
-            state_bytes = sum(_encoded_len(decl, s, offsets2.get(a)) for a, s in states2.items()) / assets
+            state_bytes = sum(_encoded_len(decl, s, offsets2.get(a), sends2.get(a, 0)) for a, s in states2.items()) / assets
         else:
             state_bytes = cur / assets
         return {
