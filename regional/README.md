@@ -337,9 +337,14 @@ id, no label, no other fact about the contributors left out.
 - **The message must exist.** Label mode refuses to start when the contracts
   package has no `region_withheld_tally_pb2` module. Nation mode starts with
   such a package.
-- **The topic must exist.** The aggregator does not create
-  `region-withheld-tally`; it must exist at the broker. What a send to a
-  missing topic does: not measured.
+- **The topic must exist before label mode is turned on.** The aggregator
+  does not create `region-withheld-tally`. The topic must exist at the
+  broker before `OPENDDIL_LABEL_POLICY_SET` or `OPENDDIL_LABEL_POLICY_FILE`
+  is set on the aggregator. The chart creates it on every broker from the
+  chart branch `feat/region-withheld-tally-topic` (chart draft #54). That
+  branch is not on the chart's default branch yet, so a chart from the
+  default branch does not create the topic. Nation mode sends no tally and
+  needs no such topic. What a send to a missing topic does: not measured.
 
 ## Topic configuration (set in the redpanda-init bootstrap, NOT here)
 
