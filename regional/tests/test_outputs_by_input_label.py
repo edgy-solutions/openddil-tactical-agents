@@ -324,3 +324,39 @@ def test_tally_log_line_names_the_output_and_holds_no_asset_id(caplog):
         f"aggregator({REGION}): factors withheld 1 (input_unlabelled_logistics=1)",
     ]
     assert all("SECRET-ID" not in m for m in caplog.messages)
+
+
+# 13
+def test_nation_mode_cm_record_without_a_pair_is_withheld_and_counted():
+    assert agg._LABEL_POLICY is None
+    r = _Rig()
+    paired = _asset(logistics_severity=1, logistics_factors=["f1"])
+    fill_slots(paired, only=["logistics"], nation="ATL", release=["BDR"])
+    r.assets["paired"] = paired
+    _apply_cm(r.assets, _cm_payload(asset_id="paired"))
+    assert r.assets["paired"].labels["cm"]["nation"] == ""
+    assert r.assets["paired"].labels["cm"]["release"] == []
+    # An asset with no pair on any input stays in the class released to
+    # nobody, counted there, as before.
+    bare = _asset(logistics_severity=1)
+    fill_slots(bare, only=["logistics"])
+    r.assets["bare"] = bare
+    _apply_cm(r.assets, _cm_payload(asset_id="bare"))
+
+    snapshot = list(r.assets.items())
+    classes, tally = agg._partition_by_audience(snapshot, "fleet")
+    assert tally == {"input_no_nation_cm": 1}
+    assert {k: [a for a, _s in v] for k, v in classes.items()} == {"": ["bare"]}
+    r.sweep()
+    assert _fleet_rows(r) == {(): 1}
+    rows = sum(m.asset_count for m in r.fleet_msgs().values())
+    assert rows + sum(tally.values()) == len(snapshot)
+    # Factors read logistics alone and still go out under its pair.
+    assert ("ATL", "BDR") in _factor_releases(r)
+
+    # A maintenance record with a pair clears the count.
+    _apply_cm(r.assets, _cm_payload(asset_id="paired", originator_nation="ATL",
+                                    releasable_to=["BDR"]))
+    _classes, tally = agg._partition_by_audience(list(r.assets.items()),
+                                                 "fleet")
+    assert tally == {}

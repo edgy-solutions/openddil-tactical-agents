@@ -143,6 +143,11 @@ The reason words a withheld count can carry:
 
 - `input_unlabelled_<input>`: the input's latest record carried no usable
   label (label mode).
+- `input_no_nation_cm`: the latest maintenance status record carried no
+  nation pair (neither an originator nation nor a release list) while the
+  asset's logistics record has one (nation mode). The asset is withheld from
+  the fleet row until a maintenance record with a pair arrives. An asset
+  with no pair on any input stays in the class released to nobody.
 - `earlier_entry_<input>`: the entry was written before per-input labels.
 - `no_input`: a fleet asset with no data from any input it reads (label
   mode; in nation mode such an asset is counted in the class released to

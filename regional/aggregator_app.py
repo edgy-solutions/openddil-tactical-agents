@@ -92,6 +92,9 @@ OTHER_POLICY = "other_policy"
 # Reason for a body under the active policy that label_from_body cannot turn
 # into an admission label (several authors, or malformed).
 NOT_ADMISSIBLE = "label_body_not_admissible"
+# Reason, in nation mode, for an asset whose latest maintenance record carried
+# no nation pair (no originator nation and no release list).
+NO_NATION_CM = "input_no_nation_cm"
 
 
 _LOGISTICS_SEVERITY_NAME = {
@@ -1284,8 +1287,14 @@ def _partition_by_audience(snapshot, output: str):
 
     Returns ({class key: [(asset_id, state), ...]}, {reason: count}). An
     entry written before the slots has data for an input and no slot for it;
-    it is in no class and is counted under earlier_entry_<input>. The tally
-    holds counts, never asset ids.
+    it is in no class and is counted under earlier_entry_<input>. An asset
+    whose latest CM record carried no nation pair, while another input this
+    output reads has one, is in no class and is counted under
+    input_no_nation_cm: without the count the CM record alone would
+    intersect its audience to the empty set and the asset would sit,
+    uncounted, in the class released to nobody. An asset with no pair on any
+    input it reads stays in that class, as before. The tally holds counts,
+    never asset ids.
     """
     buckets: dict = {}
     withheld: dict = {}
@@ -1298,6 +1307,11 @@ def _partition_by_audience(snapshot, output: str):
             withheld[reason] = withheld.get(reason, 0) + 1
             continue
         slots = state.labels or {}
+        if ("cm" in names and not _slot_audience(slots.get("cm"))
+                and any(_slot_audience(slots.get(n))
+                        for n in names if n != "cm")):
+            withheld[NO_NATION_CM] = withheld.get(NO_NATION_CM, 0) + 1
+            continue
         audience = None
         for name in names:
             part = _slot_audience(slots.get(name))
