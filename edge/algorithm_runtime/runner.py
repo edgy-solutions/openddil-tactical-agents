@@ -203,8 +203,10 @@ class Wiring:
                 and stored[0] == position[0] and stored[1] is not None and position[1] <= stored[1]):
             if stored_sends is None:
                 _count(self.counters, {REPLAYED_COUNTER: 1, REPLAYED_OUTPUTS_UNKNOWN_COUNTER: 1})
-            else:
+            elif stored_sends:
                 _count(self.counters, {REPLAYED_COUNTER: 1, REPLAYED_OUTPUTS_COUNTER: stored_sends})
+            else:   # nothing was lost; adding 0 would log the counter at 0 on every such skip
+                _count(self.counters, {REPLAYED_COUNTER: 1})
             return None, []
         new_state, sends = self._process(raw, record_time_ns, state)
         if new_state is not None and self.decl.state_persistence == "durable" and position is not None:

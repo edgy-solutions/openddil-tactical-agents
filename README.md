@@ -80,7 +80,8 @@ part. Skips are counted as `replayed_record_skipped`. The record also stores
 `runner_input_sends`, the number of sends its record produced; a skip counts
 them as `replayed_outputs_not_resent` in the same warning (they were lost if
 the process died before sending, sent if after: the most that can have been
-lost), or `replayed_outputs_unknown` for a record from before the count. A
+lost; a record that sent nothing adds nothing), or `replayed_outputs_unknown`
+for a record from before the count. A
 changelog value written before the fence existed has no fence fields and is
 processed.
 

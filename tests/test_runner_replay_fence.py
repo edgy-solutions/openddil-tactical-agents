@@ -170,7 +170,7 @@ def test_redelivering_a_record_with_sends_counts_them_as_not_resent(caplog):
     assert any(f"counter replayed_outputs_not_resent={n}" in m for m in lines)
 
 
-def test_redelivering_a_record_with_no_sends_counts_zero_outputs():
+def test_redelivering_a_record_with_no_sends_counts_zero_outputs(caplog):
     agent = Agent(*make_thermal())
     rec = None
     for candidate in thermal_records():
@@ -179,10 +179,15 @@ def test_redelivering_a_record_with_no_sends_counts_zero_outputs():
             break
     assert rec is not None, "no record without sends"
     assert agent.values(rec[0], SENDS) == (0,)
-    assert agent.feed(*rec) == []
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert agent.feed(*rec) == []
     assert agent.wiring.counters["replayed_record_skipped"] == 1
-    assert agent.wiring.counters.get(runner.REPLAYED_OUTPUTS_COUNTER, 0) == 0
+    assert runner.REPLAYED_OUTPUTS_COUNTER not in agent.wiring.counters
     assert runner.REPLAYED_OUTPUTS_UNKNOWN_COUNTER not in agent.wiring.counters
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("counter replayed_record_skipped=1" in m for m in lines)
+    assert not any("replayed_outputs" in m for m in lines)
 
 
 def test_an_old_record_without_the_send_count_counts_unknown():
