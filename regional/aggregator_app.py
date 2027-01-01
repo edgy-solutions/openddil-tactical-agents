@@ -39,11 +39,13 @@ follow-up #11's sustainment-data test fixtures.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
 import logging
 import os
+import re
 import sys
 import time
 from datetime import timedelta
@@ -60,6 +62,14 @@ from openddil.regional.v1 import (
     region_wear_trends_pb2 as wt_pb,
 )
 from openddil.telemetry.v1 import telemetry_pb2 as tpb
+
+# The withheld tally message is optional at import: a contracts package from
+# before the tally lacks it, and nation mode must still start with such a
+# package. Label mode needs it and refuses to start without it.
+try:
+    from openddil.regional.v1 import region_withheld_tally_pb2 as tally_pb
+except ImportError:
+    tally_pb = None
 
 from severity import (
     bucket_from_cm_state,
@@ -121,6 +131,7 @@ _OPERATIONAL_STATUS_COLUMN = {
 
 _TOP_FACTORS_N = int(os.getenv("REGIONAL_TOP_FACTORS_N", "10"))
 _HEARTBEAT_S = float(os.getenv("REGIONAL_HEARTBEAT_INTERVAL_S", "30"))
+_TALLY_SEND_TIMEOUT_S = float(os.getenv("REGIONAL_TALLY_SEND_TIMEOUT_S", "5"))
 
 # Output topic names. Fixed (not env-tunable): the projector handlers
 # subscribe to these exact names; tunability would require coordinated
@@ -128,6 +139,7 @@ _HEARTBEAT_S = float(os.getenv("REGIONAL_HEARTBEAT_INTERVAL_S", "30"))
 _TOPIC_FLEET_SUMMARY = "region-fleet-summary"
 _TOPIC_TOP_FACTORS = "region-top-factors"
 _TOPIC_WEAR_TRENDS = "region-wear-trends"
+_TOPIC_WITHHELD_TALLY = "region-withheld-tally"
 
 
 # Per-asset state record stored in the aggregator's Faust Table.
@@ -264,6 +276,11 @@ def make_aggregator_app(
     # aggregator never falls back to nation classes by mistake.
     global _LABEL_POLICY
     _LABEL_POLICY = load_label_policy_from_env()
+    if _LABEL_POLICY is not None and tally_pb is None:
+        raise LabelPolicyError(
+            "label mode needs the withheld tally message "
+            "(openddil.regional.v1.region_withheld_tally_pb2), which this "
+            "contracts package does not have")
     if _LABEL_POLICY is not None:
         log.info("aggregator(%s): label mode on, policy %s",
                  region_id, _LABEL_POLICY.policy_id)
@@ -299,6 +316,7 @@ def make_aggregator_app(
     out_fleet_summary = app.topic(_TOPIC_FLEET_SUMMARY, value_type=bytes)
     out_top_factors = app.topic(_TOPIC_TOP_FACTORS, value_type=bytes)
     out_wear_trends = app.topic(_TOPIC_WEAR_TRENDS, value_type=bytes)
+    out_withheld_tally = app.topic(_TOPIC_WITHHELD_TALLY, value_type=bytes)
 
     @app.agent(fan_in)
     async def on_fan_in(stream):
@@ -349,6 +367,7 @@ def make_aggregator_app(
                 out_fleet_summary=out_fleet_summary,
                 out_top_factors=out_top_factors,
                 out_wear_trends=out_wear_trends,
+                out_withheld_tally=out_withheld_tally,
             )
 
     @app.timer(interval=timedelta(seconds=_HEARTBEAT_S))
@@ -542,20 +561,46 @@ async def _emit_rollups(
     out_fleet_summary,
     out_top_factors,
     out_wear_trends,
+    out_withheld_tally,
 ) -> None:
     snapshot = list(assets_latest.items())
-    if not snapshot and not emitted:
-        # Cold start — projector cold-state surfaces "Awaiting first
-        # emission..." in the UI. Skip emit until at least one asset has
-        # been observed. (An empty snapshot WITH emitted partials is not
-        # cold start: every class we emitted has vanished and must retire.)
+    # An empty table with nothing emitted is one of two cases.
+    #  - Cold start: this process has sent no tally for the region. Skip the
+    #    emit until an asset has been observed; the projector shows "Awaiting
+    #    first emission..." and a reader takes no record to mean unknown, not
+    #    zero. (An empty snapshot WITH emitted partials is not cold start:
+    #    every class we emitted has vanished and must retire.)
+    #  - Emptied: label mode, and this process has sent a tally for this
+    #    region. Every contributor may have been withheld, so no class row was
+    #    ever emitted, and the last tally on the topic would stay non-zero. So
+    #    a zero tally goes out for each such output, every sweep while the
+    #    table stays empty (see below).
+    # Not covered: after a restart with an empty table this process has no
+    # memory of an earlier tally, so it takes the cold-start path and the
+    # stale tally stays on the topic.
+    emptied = (not snapshot and not emitted and _LABEL_POLICY is not None
+               and any(r == region_id for r, _o in _TALLY_SENT))
+    if not snapshot and not emitted and not emptied:
         return
+
+    if _LABEL_POLICY is not None and tally_pb is None:
+        raise LabelPolicyError(
+            "label mode needs the withheld tally message "
+            "(openddil.regional.v1.region_withheld_tally_pb2)")
 
     _count_unreported_rows()
 
     now_ns = int(time.time() * 1_000_000_000)
     now_ts = Timestamp()
     now_ts.FromNanoseconds(now_ns)
+
+    if emptied:
+        for output in _TALLY_OUTPUT_ORDER:
+            if (region_id, output) in _TALLY_SENT:
+                await _emit_tally(region_id=region_id, output=output,
+                                  withheld={}, now_ts=now_ts,
+                                  out=out_withheld_tally)
+        return
 
     # ONE PARTIAL PER RELEASABILITY CLASS. Every emission below is computed
     # over ONE class's contributors only, so no number ever contains data its
@@ -589,6 +634,10 @@ async def _emit_rollups(
                           label_body=labels.get(cls) if policy is not None
                           else None):
                 sent.add(f"{output}|{cls}")
+        if policy is not None:
+            await _emit_tally(region_id=region_id, output=output,
+                              withheld=withheld, now_ts=now_ts,
+                              out=out_withheld_tally)
 
     # RETIRE WHAT VANISHED. The output topics are compacted and the projector
     # upserts on (region_id, releasability_class), so a partial that is simply
@@ -807,6 +856,100 @@ def _log_withheld(region_id: str, output: str, withheld: dict) -> None:
                  "labels any more", region_id, output)
 
 
+_TALLY_ROLLUP = {"fleet": "FLEET_SUMMARY", "factors": "TOP_FACTORS",
+                 "wear": "WEAR_TRENDS"}
+# The sweep's output order, fixed.
+_TALLY_OUTPUT_ORDER = ("fleet", "factors", "wear")
+# The (region_id, output) pairs this process has handed a tally to the send
+# for. In process memory only; never cleared.
+_TALLY_SENT: set = set()
+# Counts left out of a tally since the process started. In the log and in the
+# process only; no reader. A tally is built for each output at every sweep,
+# each from its own map, so an entry that stays bad is counted again at every
+# sweep: this says how often a count was left out, not how many entries are bad.
+_TALLY_COUNTS_LEFT_OUT: dict = {"counts": 0}
+# A reason name in the tally: a fixed lower-case word, never built from data.
+_REASON_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_REASON_REFUSED = "reason_name_refused"
+
+
+def _tally_reasons(withheld: dict) -> dict:
+    """The map that goes into the tally. A count that is not a positive int
+    is left out. A reason that is a plain name keeps it; the count of any
+    other reason is added under reason_name_refused. The log line for refused
+    names holds counts and lengths, never a name: it may hold record text.
+    One more error line says how many counts were left out, when any were,
+    and how many so far in this process; it holds those numbers only."""
+    out: dict = {}
+    refused = 0
+    refused_total = 0
+    lengths = []
+    left_out = 0
+    for reason, n in withheld.items():
+        if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+            left_out += 1
+            continue
+        if isinstance(reason, str) and _REASON_NAME.fullmatch(reason):
+            out[reason] = out.get(reason, 0) + n
+            continue
+        refused += 1
+        refused_total += n
+        lengths.append(len(reason) if isinstance(reason, str) else -1)
+    if refused:
+        out[_REASON_REFUSED] = out.get(_REASON_REFUSED, 0) + refused_total
+        log.error("aggregator: %d withheld reason names refused (%s), %d "
+                  "contributors counted under it; name lengths (-1 for not "
+                  "a string): %s", refused, _REASON_REFUSED, refused_total,
+                  lengths)
+    if left_out:
+        _TALLY_COUNTS_LEFT_OUT["counts"] += left_out
+        log.error("aggregator: %d withheld counts left out of the tally "
+                  "(not a positive whole number); %d so far", left_out,
+                  _TALLY_COUNTS_LEFT_OUT["counts"])
+    return out
+
+
+# A TALLY SEND TO A TOPIC THAT DOES NOT EXIST. Measured with faust-streaming
+# 0.15.6, aiokafka 0.11.0 and Redpanda with auto-create off: faust does not
+# create `region-withheld-tally`, and a send to it does not return. aiokafka
+# polls for the topic's metadata every 100 ms until the producer's request
+# timeout (faust's producer_request_timeout, 1200 s unless set), and only then
+# raises UnknownTopicOrPartitionError, which faust wraps in ProducerSendError.
+# Unbounded, the sweep stalled at the first tally: the other outputs' rows
+# were not sent, no further sweep ran, and nothing was counted for 20
+# minutes. With a known topic the send returns at once (the row is queued),
+# so the bound only cuts a send that is waiting on metadata or on a full
+# buffer. A send cut off is counted under stream "tally", cause
+# "send_timed_out", in _ROWS_NOT_SENT and logged by _row_not_sent; the sweep
+# goes on. Only the tally is bounded, not the class or retirement rows.
+async def _emit_tally(*, region_id: str, output: str, withheld: dict,
+                      now_ts: Timestamp, out) -> None:
+    """Send one output's withheld tally: counts by reason and nothing else.
+    It is sent every sweep, also at zero, and is never retired."""
+    msg = tally_pb.RegionWithheldTally(
+        region_id=region_id,
+        rollup=tally_pb.RegionRollup.Value(
+            "REGION_ROLLUP_" + _TALLY_ROLLUP[output]))
+    for reason, n in _tally_reasons(withheld).items():
+        msg.withheld_by_reason[reason] = n
+    msg.withheld_total = sum(msg.withheld_by_reason.values())
+    msg.observed_at.CopyFrom(now_ts)
+    _stamp_provenance(msg.provenance, region_id, now_ts)
+    rollup = tally_pb.RegionRollup.Name(msg.rollup)[len("REGION_ROLLUP_"):].lower()
+    _TALLY_SENT.add((region_id, output))
+    value = msg.SerializeToString()
+    entries = len(msg.withheld_by_reason)
+    try:
+        await asyncio.wait_for(
+            _send_row(out, region_id=region_id, stream="tally", cls=rollup,
+                      value=value, entries=entries,
+                      key=msg.region_id + "|" + rollup),
+            timeout=_TALLY_SEND_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        _row_not_sent(region_id, "tally", rollup, len(value), entries,
+                      "send_timed_out")
+
+
 def _row_not_sent(region_id: str, stream: str, cls: str, size: int,
                   entries: int, cause: str) -> None:
     count = _ROWS_NOT_SENT.get((stream, cause), 0) + 1
@@ -819,21 +962,25 @@ def _row_not_sent(region_id: str, stream: str, cls: str, size: int,
 
 
 async def _send_row(out, *, region_id: str, stream: str, cls: str,
-                    value: bytes, entries: int) -> None:
-    """Send one class row. A send the producer refuses, or a delivery that
+                    value: bytes, entries: int,
+                    key: str | None = None) -> None:
+    """Send one class row (or, with `key`, a record under that key). A send the producer refuses, or a delivery that
     fails afterwards, is counted and logged (see ROWS THE BROKER DOES NOT
     TAKE) and never raised. A delivery nobody reports is counted apart (see
     DELIVERIES NOBODY REPORTED). Any other exception is raised as before."""
     size = len(value)
     try:
-        # `out` is one of the three rollup topics, handed in by the caller.
+        # `out` is one of the four output topics, handed in by the caller.
         # The notes name them for tests/test_produces_manifest.py, which
         # cannot follow a topic passed as an argument. Any change to a place
         # that sends to a topic needs `python -m pytest
         # tests/test_produces_manifest.py` from the repository root too.
         pending = await out.send(  # produces: region-fleet-summary
-            key=_partial_key(region_id, cls),  # produces: region-top-factors
-            value=value)  # produces: region-wear-trends
+            key=(key if key is not None
+                 else _partial_key(region_id, cls)),  # produces: region-top-factors
+            value=value,  # produces: region-wear-trends
+            # produces: region-withheld-tally
+        )
     except ProducerSendError as exc:
         _row_not_sent(region_id, stream, cls, size, entries,
                       type(exc.__cause__ or exc).__name__)

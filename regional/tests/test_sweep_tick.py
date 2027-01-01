@@ -45,7 +45,8 @@ class _Rig:
         self.sweep_body = self.agent.fun if self.agent else self.heartbeat
         self.topics = inspect.getclosurevars(self.sweep_body).nonlocals
         self.sent = []
-        for name in ("out_fleet_summary", "out_top_factors", "out_wear_trends"):
+        for name in ("out_fleet_summary", "out_top_factors", "out_wear_trends",
+                     "out_withheld_tally"):
             monkeypatch.setattr(self.topics[name], "send", self._recorder(name))
 
     def _recorder(self, name):
@@ -146,7 +147,8 @@ def test_emit_rollups_outside_stream_is_refused_by_faust(rig):
             region_id=REGION, assets_latest=rig.assets, emitted=rig.emitted,
             out_fleet_summary=topics["out_fleet_summary"],
             out_top_factors=topics["out_top_factors"],
-            out_wear_trends=topics["out_wear_trends"]))
+            out_wear_trends=topics["out_wear_trends"],
+            out_withheld_tally=topics["out_withheld_tally"]))
 
 
 def test_unchanged_classes_are_not_rewritten_to_the_changelog(rig):

@@ -21,6 +21,7 @@ workloads:
       - region-fleet-summary
       - region-top-factors
       - region-wear-trends
+      - region-withheld-tally
       - "region-${OPENDDIL_REGION_ID}-aggregator-region_${OPENDDIL_REGION_ID|us}_assets_latest-changelog"
       - "region-${OPENDDIL_REGION_ID}-aggregator-region_${OPENDDIL_REGION_ID|us}_emitted_partials-changelog"
       - "region-${OPENDDIL_REGION_ID}-aggregator-sweep-tick"

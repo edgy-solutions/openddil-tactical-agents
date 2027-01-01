@@ -61,6 +61,16 @@ class _Topic:
         self.sent.append((key, value))
 
 
+class _DeliveredTopic(_Topic):
+    """Takes every row and reports it delivered (the tally topic here)."""
+
+    async def send(self, key, value):
+        self.sent.append((key, value))
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(None)
+        return fut
+
+
 class _RefusingTopic(_Topic):
     """The producer's own limit: an oversize value raises at the call, the
     way faust wraps the client's error."""
@@ -132,7 +142,8 @@ class _Rig:
             await agg._emit_rollups(
                 region_id=REGION, assets_latest=self.assets, emitted=self.emitted,
                 out_fleet_summary=self.fleet, out_top_factors=self.factors,
-                out_wear_trends=self.wear)
+                out_wear_trends=self.wear,
+                out_withheld_tally=_DeliveredTopic())
             # Let a delivery that fails afterwards reach its callback.
             await asyncio.sleep(0)
             await asyncio.sleep(0)
