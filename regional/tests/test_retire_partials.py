@@ -14,6 +14,7 @@ from openddil.regional.v1 import region_top_factors_pb2 as tf_pb
 from openddil.regional.v1 import region_wear_trends_pb2 as wt_pb
 
 import aggregator_app as agg
+from tests._slots import fill_slots
 
 REGION = "region-east"
 
@@ -36,11 +37,10 @@ def _run(coro):
 
 
 def _state(releasable=(), factors=None, wear=None):
-    return agg.AssetState(
-        releasable_to=list(releasable),
+    return fill_slots(agg.AssetState(
         logistics_factors=factors or [],
         sustainment_wear=wear or {},
-    )
+    ), release=releasable)
 
 
 class _Rig:

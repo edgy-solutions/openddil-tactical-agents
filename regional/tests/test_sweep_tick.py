@@ -14,6 +14,7 @@ import types
 import pytest
 
 import aggregator_app as agg
+from tests._slots import fill_slots
 
 REGION = "region-east"
 TIMEOUT_S = 10
@@ -63,7 +64,7 @@ class _Rig:
         for k in list(self.assets.data.keys()):
             del self.assets.data[k]
         for asset_id, rel in classes.items():
-            self.assets.data[asset_id] = agg.AssetState(releasable_to=list(rel))
+            self.assets.data[asset_id] = fill_slots(agg.AssetState(), release=rel)
 
 
 def _yield_per_tick(agent):

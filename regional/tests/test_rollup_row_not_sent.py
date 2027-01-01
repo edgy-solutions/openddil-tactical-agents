@@ -25,6 +25,7 @@ from faust.exceptions import ProducerSendError
 from openddil.regional.v1 import region_top_factors_pb2 as tf_pb
 
 import aggregator_app as agg
+from tests._slots import fill_slots
 
 REGION = "region-east"
 POLICY = "urn:oid:1.3.6.1.4.1.32473.2"
@@ -104,9 +105,10 @@ class _Table(dict):
 def _asset(nation, factors=(), wear=()):
     body = {"policy": POLICY, "v": 2,
             "dims": {"nation": {"author": nation, "release": []}}}
-    state = agg.AssetState(label_key="lk2:contributor", label_body=json.dumps(body))
+    state = agg.AssetState()
     state.logistics_factors = [(f, "SEVERITY_WARN") for f in factors]
     state.sustainment_wear = {c: {"unit": "h", "rul": 5.0} for c in wear}
+    fill_slots(state, key="lk2:contributor", body=json.dumps(body))
     return state
 
 
