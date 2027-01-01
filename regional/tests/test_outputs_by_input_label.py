@@ -360,3 +360,62 @@ def test_nation_mode_cm_record_without_a_pair_is_withheld_and_counted():
     _classes, tally = agg._partition_by_audience(list(r.assets.items()),
                                                  "fleet")
     assert tally == {}
+
+
+# 14
+def test_nation_mode_logistics_record_without_a_pair_is_withheld_and_counted():
+    assert agg._LABEL_POLICY is None
+    r = _Rig()
+    unpaired = _asset(logistics_severity=1, logistics_factors=["f1"])
+    fill_slots(unpaired, only=["logistics"])
+    r.assets["unpaired"] = unpaired
+    _apply_cm(r.assets, _cm_payload(asset_id="unpaired",
+                                    originator_nation="ATL"))
+    assert r.assets["unpaired"].labels["cm"]["nation"] == "ATL"
+    # An asset with no pair on either input stays in the class released to
+    # nobody, uncounted.
+    bare = _asset(logistics_severity=1)
+    fill_slots(bare, only=["logistics"])
+    r.assets["bare"] = bare
+    _apply_cm(r.assets, _cm_payload(asset_id="bare"))
+
+    snapshot = list(r.assets.items())
+    classes, tally = agg._partition_by_audience(snapshot, "fleet")
+    assert tally == {"input_no_nation_logistics": 1}
+    assert {k: [a for a, _s in v] for k, v in classes.items()} == {"": ["bare"]}
+    r.sweep()
+    assert _fleet_rows(r) == {(): 1}
+    rows = sum(m.asset_count for m in r.fleet_msgs().values())
+    assert rows + sum(tally.values()) == len(snapshot)
+
+
+# 15
+def test_nation_mode_factors_do_not_count_a_logistics_record_without_a_pair():
+    r = _Rig()
+    st = _asset(logistics_severity=1, logistics_factors=["f1"])
+    fill_slots(st, only=["logistics"])
+    r.assets["a1"] = st
+    _apply_cm(r.assets, _cm_payload(asset_id="a1", originator_nation="ATL"))
+    classes, tally = agg._partition_by_audience(list(r.assets.items()),
+                                                "factors")
+    assert tally == {}
+    assert {k: [a for a, _s in v] for k, v in classes.items()} == {"": ["a1"]}
+
+
+# 16
+def test_nation_mode_logistics_record_with_a_pair_clears_the_count():
+    r = _Rig()
+    st = _asset(logistics_severity=1, logistics_factors=["f1"])
+    fill_slots(st, only=["logistics"])
+    r.assets["a1"] = st
+    _apply_cm(r.assets, _cm_payload(asset_id="a1", originator_nation="ATL"))
+    _classes, tally = agg._partition_by_audience(list(r.assets.items()),
+                                                 "fleet")
+    assert tally == {"input_no_nation_logistics": 1}
+
+    # A later logistics record carries a pair: the slot is rewritten whole.
+    fill_slots(r.assets["a1"], only=["logistics"], nation="ATL")
+    classes, tally = agg._partition_by_audience(list(r.assets.items()),
+                                                "fleet")
+    assert tally == {}
+    assert {k: [a for a, _s in v] for k, v in classes.items()} == {"ATL": ["a1"]}
