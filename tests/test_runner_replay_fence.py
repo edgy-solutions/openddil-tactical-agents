@@ -202,6 +202,78 @@ def test_an_old_record_without_the_send_count_counts_unknown():
     assert runner.REPLAYED_OUTPUTS_COUNTER not in agent.wiring.counters
 
 
+def _crash_window(records, k):
+    """Crash after record k, restore, redeliver k-2..k. Returns (restored, table before)."""
+    crashed = Agent(*make_thermal())
+    for rec in records[:k + 1]:
+        crashed.feed(*rec)
+    restored = Agent(*make_thermal())
+    restored.table = dict(crashed.table)
+    before = dict(restored.table)
+    for rec in records[k - 2:k + 1]:
+        assert restored.feed(*rec) == []
+        assert restored.table == before
+    return restored
+
+
+def _thermal_send_counts(records):
+    straight = Agent(*make_thermal())
+    return [len(straight.feed(*rec)) for rec in records]
+
+
+def test_a_crash_window_of_one_asset_counts_only_the_fence_records_sends():
+    records = thermal_records()
+    counts = _thermal_send_counts(records)
+    ks = [i for i in range(2, len(records)) if counts[i] > 0]
+    assert ks, "no record from index 2 on sent an output"
+    k = ks[0]
+    restored = _crash_window(records, k)
+    c = restored.wiring.counters
+    # Three skips of one asset: the fence record's sends are counted once, not three times.
+    assert c["replayed_record_skipped"] == 3
+    assert c[runner.REPLAYED_OUTPUTS_COUNTER] == counts[k]
+    assert c[runner.REPLAYED_OUTPUTS_UNKNOWN_COUNTER] == 2
+
+
+def test_a_crash_window_below_the_fence_of_a_record_with_no_sends_adds_nothing_known():
+    records = thermal_records()
+    counts = _thermal_send_counts(records)
+    ks = [i for i in range(2, len(records)) if counts[i] == 0]
+    assert ks, "no record from index 2 on sent nothing"
+    restored = _crash_window(records, ks[0])
+    c = restored.wiring.counters
+    assert c["replayed_record_skipped"] == 3
+    assert runner.REPLAYED_OUTPUTS_COUNTER not in c
+    assert c[runner.REPLAYED_OUTPUTS_UNKNOWN_COUNTER] == 2
+
+
+def test_a_two_asset_crash_window_counts_each_assets_fence_record_once():
+    records = wear_records()
+    straight = Agent(*make_wear())
+    counts = [len(straight.feed(*rec)) for rec in records]
+    crashed = Agent(*make_wear())
+    for rec in records[:10]:
+        crashed.feed(*rec)
+    restored = Agent(*make_wear())
+    restored.table = dict(crashed.table)
+    for rec in records[5:]:
+        restored.feed(*rec)
+    fence = {}
+    for i, rec in enumerate(records[:10]):
+        fence[rec[0]] = i
+    expected_known = sum(counts[i] for i in fence.values())
+    expected_unknown = sum(1 for i in range(5, 10) if i not in fence.values())
+    c = restored.wiring.counters
+    assert c["replayed_record_skipped"] == 5
+    if expected_known:
+        assert c[runner.REPLAYED_OUTPUTS_COUNTER] == expected_known
+    else:
+        assert runner.REPLAYED_OUTPUTS_COUNTER not in c
+    assert c[runner.REPLAYED_OUTPUTS_UNKNOWN_COUNTER] == expected_unknown
+    for asset in "ab":
+        assert restored.values(asset, *WEAR_FIELDS) == straight.values(asset, *WEAR_FIELDS)
+
+
 def test_the_reserved_fields_end_with_the_send_count():
     from algorithm_runtime import declaration
     assert declaration.RESERVED_STATE_FIELDS[2] == SENDS

@@ -188,10 +188,11 @@ class Wiring:
 
         A skipped record's outputs are not resent. The process may have died
         before sending them (lost) or after (sent); the runner cannot tell.
-        The stored send count is what the record produced the first time, so
-        it is the most that can have been lost: counted as
-        `replayed_outputs_not_resent`, or `replayed_outputs_unknown` when the
-        record predates the count."""
+        The stored send count belongs to the record at the fence only. That
+        record's count is the most that can have been lost from it: counted
+        as `replayed_outputs_not_resent`. A skipped record below the fence
+        has no stored count and is counted as `replayed_outputs_unknown`, as
+        is a record from before the count."""
         if state is not None:
             state = dict(state)
             stored = (state.pop(FENCE_FIELDS[0], None), state.pop(FENCE_FIELDS[1], None))
@@ -201,7 +202,8 @@ class Wiring:
             stored_sends = None
         if (self.decl.state_persistence == "durable" and position is not None
                 and stored[0] == position[0] and stored[1] is not None and position[1] <= stored[1]):
-            if stored_sends is None:
+            if position[1] < stored[1] or stored_sends is None:
+                # below the fence its own count was never stored; the stored one is the fence record's
                 _count(self.counters, {REPLAYED_COUNTER: 1, REPLAYED_OUTPUTS_UNKNOWN_COUNTER: 1})
             elif stored_sends:
                 _count(self.counters, {REPLAYED_COUNTER: 1, REPLAYED_OUTPUTS_COUNTER: stored_sends})
