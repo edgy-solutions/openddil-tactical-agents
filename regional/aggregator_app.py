@@ -105,6 +105,11 @@ NOT_ADMISSIBLE = "label_body_not_admissible"
 # Reason, in nation mode, for an asset whose latest maintenance record carried
 # no nation pair (no originator nation and no release list).
 NO_NATION_CM = "input_no_nation_cm"
+# Reason, in nation mode, for an asset whose latest logistics record carried
+# no nation pair (no originator nation and no release list) while another
+# input it reads has one.
+NO_NATION_LOGISTICS = "input_no_nation_logistics"
+_NO_NATION_REASON = {"cm": NO_NATION_CM, "logistics": NO_NATION_LOGISTICS}
 
 
 _LOGISTICS_SEVERITY_NAME = {
@@ -1435,13 +1440,17 @@ def _partition_by_audience(snapshot, output: str):
     Returns ({class key: [(asset_id, state), ...]}, {reason: count}). An
     entry written before the slots has data for an input and no slot for it;
     it is in no class and is counted under earlier_entry_<input>. An asset
-    whose latest CM record carried no nation pair, while another input this
-    output reads has one, is in no class and is counted under
-    input_no_nation_cm: without the count the CM record alone would
-    intersect its audience to the empty set and the asset would sit,
-    uncounted, in the class released to nobody. An asset with no pair on any
-    input it reads stays in that class, as before. The tally holds counts,
-    never asset ids.
+    with no nation pair on one input it reads (its latest CM record, or its
+    latest logistics record), while another input it reads has one, is in no
+    class and is counted once, under input_no_nation_cm or
+    input_no_nation_logistics for the input with no pair: without the count
+    that input alone would intersect the audience to the empty set and the
+    asset would sit, uncounted, in the class released to nobody. If more
+    than one input had no pair while another had one (not possible today:
+    only fleet reads two of these inputs), the asset is counted once, under
+    the first such input in the order logistics, cm. An asset with no pair
+    on any input it reads stays in that class, as before. The tally holds
+    counts, never asset ids.
     """
     buckets: dict = {}
     withheld: dict = {}
@@ -1454,10 +1463,13 @@ def _partition_by_audience(snapshot, output: str):
             withheld[reason] = withheld.get(reason, 0) + 1
             continue
         slots = state.labels or {}
-        if ("cm" in names and not _slot_audience(slots.get("cm"))
-                and any(_slot_audience(slots.get(n))
-                        for n in names if n != "cm")):
-            withheld[NO_NATION_CM] = withheld.get(NO_NATION_CM, 0) + 1
+        audiences = {n: _slot_audience(slots.get(n)) for n in names}
+        empty = next((n for n in names if not audiences[n]
+                      and n in _NO_NATION_REASON
+                      and any(audiences[m] for m in names if m != n)), None)
+        if empty is not None:
+            key = _NO_NATION_REASON[empty]
+            withheld[key] = withheld.get(key, 0) + 1
             continue
         audience = None
         for name in names:
