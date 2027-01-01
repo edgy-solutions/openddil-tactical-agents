@@ -76,8 +76,16 @@ appended after the declared ones: `runner_input_partition` and
 a record on the same partition whose offset is at or below the stored one:
 state is unchanged, and a fenced record sends nothing. The fence lives in the
 same changelog record as the state, so one write carries both and they cannot
-part. Skips are counted as `replayed_record_skipped`. A changelog value
-written before the fence existed has no fence fields and is processed.
+part. Skips are counted as `replayed_record_skipped`. The record also stores
+`runner_input_sends`, the number of sends its record produced. That count
+belongs to the record at the fence only. A skip of that record counts it as
+`replayed_outputs_not_resent` in the same warning (they were lost if the
+process died before sending, sent if after: the most that can have been
+lost; a record that sent nothing adds nothing). A skipped record below the
+fence has no stored count and is counted as `replayed_outputs_unknown`, as is
+a record from before the count. A
+changelog value written before the fence existed has no fence fields and is
+processed.
 
 ## Changelog lag is NOT table-recovery state (READ BEFORE FILING A BUG)
 

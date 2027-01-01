@@ -133,3 +133,154 @@ def test_thermal_replayed_from_a_restored_table_equals_one_straight_pass():
         restored.feed(*rec)
     names = ("last_temp_k", "temp_ewma_k")
     assert restored.values("t", *names) == straight.values("t", *names)
+
+
+# --- the outputs a skipped replay does not resend -------------------------------------
+SENDS = "runner_input_sends"
+
+
+def first_record_with_sends(records, agent_factory):
+    """(agent after feeding up to it, record, n) for the first record that sent."""
+    agent = agent_factory()
+    for rec in records:
+        n = len(agent.feed(*rec))
+        if n > 0:
+            return agent, rec, n
+    raise AssertionError("no record produced a send")
+
+
+def test_a_durable_record_stores_how_many_sends_it_produced():
+    agent, rec, n = first_record_with_sends(thermal_records(), lambda: Agent(*make_thermal()))
+    assert n > 0
+    assert agent.values(rec[0], SENDS) == (n,)
+
+
+def test_redelivering_a_record_with_sends_counts_them_as_not_resent(caplog):
+    agent, rec, n = first_record_with_sends(thermal_records(), lambda: Agent(*make_thermal()))
+    before = dict(agent.table)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert agent.feed(*rec) == []
+    assert agent.table == before
+    assert agent.wiring.counters["replayed_record_skipped"] == 1
+    assert agent.wiring.counters[runner.REPLAYED_OUTPUTS_COUNTER] == n
+    assert runner.REPLAYED_OUTPUTS_COUNTER == "replayed_outputs_not_resent"
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("counter replayed_record_skipped=1" in m for m in lines)
+    assert any(f"counter replayed_outputs_not_resent={n}" in m for m in lines)
+
+
+def test_redelivering_a_record_with_no_sends_counts_zero_outputs(caplog):
+    agent = Agent(*make_thermal())
+    rec = None
+    for candidate in thermal_records():
+        if agent.feed(*candidate) == []:
+            rec = candidate
+            break
+    assert rec is not None, "no record without sends"
+    assert agent.values(rec[0], SENDS) == (0,)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert agent.feed(*rec) == []
+    assert agent.wiring.counters["replayed_record_skipped"] == 1
+    assert runner.REPLAYED_OUTPUTS_COUNTER not in agent.wiring.counters
+    assert runner.REPLAYED_OUTPUTS_UNKNOWN_COUNTER not in agent.wiring.counters
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("counter replayed_record_skipped=1" in m for m in lines)
+    assert not any("replayed_outputs" in m for m in lines)
+
+
+def test_an_old_record_without_the_send_count_counts_unknown():
+    agent, rec, n = first_record_with_sends(thermal_records(), lambda: Agent(*make_thermal()))
+    stored = agent.cls.loads(agent.table[rec[0]], serializer="json")
+    old = {name: getattr(stored, name) for name in agent.names + list(runner.FENCE_FIELDS)}
+    old[SENDS] = None
+    agent.table[rec[0]] = agent.cls(**old).dumps()
+    assert agent.feed(*rec) == []
+    assert agent.wiring.counters["replayed_record_skipped"] == 1
+    assert agent.wiring.counters[runner.REPLAYED_OUTPUTS_UNKNOWN_COUNTER] == 1
+    assert runner.REPLAYED_OUTPUTS_COUNTER not in agent.wiring.counters
+
+
+def _crash_window(records, k):
+    """Crash after record k, restore, redeliver k-2..k. Returns (restored, table before)."""
+    crashed = Agent(*make_thermal())
+    for rec in records[:k + 1]:
+        crashed.feed(*rec)
+    restored = Agent(*make_thermal())
+    restored.table = dict(crashed.table)
+    before = dict(restored.table)
+    for rec in records[k - 2:k + 1]:
+        assert restored.feed(*rec) == []
+        assert restored.table == before
+    return restored
+
+
+def _thermal_send_counts(records):
+    straight = Agent(*make_thermal())
+    return [len(straight.feed(*rec)) for rec in records]
+
+
+def test_a_crash_window_of_one_asset_counts_only_the_fence_records_sends():
+    records = thermal_records()
+    counts = _thermal_send_counts(records)
+    ks = [i for i in range(2, len(records)) if counts[i] > 0]
+    assert ks, "no record from index 2 on sent an output"
+    k = ks[0]
+    restored = _crash_window(records, k)
+    c = restored.wiring.counters
+    # Three skips of one asset: the fence record's sends are counted once, not three times.
+    assert c["replayed_record_skipped"] == 3
+    assert c[runner.REPLAYED_OUTPUTS_COUNTER] == counts[k]
+    assert c[runner.REPLAYED_OUTPUTS_UNKNOWN_COUNTER] == 2
+
+
+def test_a_crash_window_below_the_fence_of_a_record_with_no_sends_adds_nothing_known():
+    records = thermal_records()
+    counts = _thermal_send_counts(records)
+    ks = [i for i in range(2, len(records)) if counts[i] == 0]
+    assert ks, "no record from index 2 on sent nothing"
+    restored = _crash_window(records, ks[0])
+    c = restored.wiring.counters
+    assert c["replayed_record_skipped"] == 3
+    assert runner.REPLAYED_OUTPUTS_COUNTER not in c
+    assert c[runner.REPLAYED_OUTPUTS_UNKNOWN_COUNTER] == 2
+
+
+def test_a_two_asset_crash_window_counts_each_assets_fence_record_once():
+    records = wear_records()
+    straight = Agent(*make_wear())
+    counts = [len(straight.feed(*rec)) for rec in records]
+    crashed = Agent(*make_wear())
+    for rec in records[:10]:
+        crashed.feed(*rec)
+    restored = Agent(*make_wear())
+    restored.table = dict(crashed.table)
+    for rec in records[5:]:
+        restored.feed(*rec)
+    fence = {}
+    for i, rec in enumerate(records[:10]):
+        fence[rec[0]] = i
+    expected_known = sum(counts[i] for i in fence.values())
+    expected_unknown = sum(1 for i in range(5, 10) if i not in fence.values())
+    c = restored.wiring.counters
+    assert c["replayed_record_skipped"] == 5
+    if expected_known:
+        assert c[runner.REPLAYED_OUTPUTS_COUNTER] == expected_known
+    else:
+        assert runner.REPLAYED_OUTPUTS_COUNTER not in c
+    assert c[runner.REPLAYED_OUTPUTS_UNKNOWN_COUNTER] == expected_unknown
+    for asset in "ab":
+        assert restored.values(asset, *WEAR_FIELDS) == straight.values(asset, *WEAR_FIELDS)
+
+
+def test_the_reserved_fields_end_with_the_send_count():
+    from algorithm_runtime import declaration
+    assert declaration.RESERVED_STATE_FIELDS[2] == SENDS
+    # The declaration's refusal of a state field with this name is in
+    # test_algorithm_declaration.py.
+
+
+def thermal_records():
+    rng = random.Random(5)
+    return [("t", thermal_event("t", 300.0 + rng.uniform(0, 80)), o) for o in range(1, 15)]

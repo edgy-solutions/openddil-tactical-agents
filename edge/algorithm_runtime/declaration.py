@@ -81,9 +81,10 @@ _MEASURED_KEYS = {
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
-# State-record fields the runner owns (the input fence). A unit may not
-# declare one: the generated record appends them after the declared fields.
-RESERVED_STATE_FIELDS = ("runner_input_partition", "runner_input_offset")
+# State-record fields the runner owns (the input fence, and the number of
+# sends the fenced record produced). A unit may not declare one: the
+# generated record appends them after the declared fields.
+RESERVED_STATE_FIELDS = ("runner_input_partition", "runner_input_offset", "runner_input_sends")
 
 
 class DeclarationError(ValueError):
@@ -358,7 +359,7 @@ def validate(raw: Any) -> Declaration:
         w = f"state.fields.{name}"
         if name in RESERVED_STATE_FIELDS:
             raise DeclarationError(
-                f"{w}: {name!r} is reserved for the runner's input fence {list(RESERVED_STATE_FIELDS)}")
+                f"{w}: {name!r} is reserved for the runner's own record fields {list(RESERVED_STATE_FIELDS)}")
         f = _mapping(f, w, {"type", "default", "nullable", "persistence"}, {"type", "default"})
         field_persistence = f.get("persistence", persistence)
         if field_persistence not in PERSISTENCES:
