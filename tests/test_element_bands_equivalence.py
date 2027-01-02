@@ -289,7 +289,7 @@ def test_ignored_inputs_through_the_unit():
     assert _band_path(rig, [0.99]) == []
 
 
-# --recorded-envelopes: the element topic's own records (second lab, asset-element-telemetry),
+# --recorded-envelopes: the element topic's own records (a test cluster, asset-element-telemetry),
 # compared through the CLI with no synth.
 def _envelope_file(tmp_path, values, topic="asset-element-telemetry"):
     import base64
