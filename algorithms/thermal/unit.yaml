@@ -35,8 +35,8 @@ outputs:
     severity: critical
 resources: {memory_mi: 1, cpu_m: 1}   # the larger edge's measured peak and mean cpu, no margin; leaves out Faust and RocksDB overhead, broker client buffers and the pod's own CPU (host is not the edge node)
 measured:
-  date: "2026-11-09"
-  recording: "second lab, rev 30, t0 2026-11-08T02:12:42Z, through the 02:23Z pull"
+  date: "2027-01-02"
+  recording: "a lab recording (dated 2026-11-08) plus the delta measured on a stand-in: 157689 records over 9 assets at the declared rate, tests/test_declared_state_sizes.py; the lab recording is not on the dev host"
   basis: recorded-timing-synthetic-values
   host: "lane 03 dev host, not the edge node; python 3.11.1"
   records: 157689
@@ -44,5 +44,5 @@ measured:
   rate_per_s: 1.799
   per_sample_us: {mean: 65.73, p99: 149.8, max: 398707.1}
   peak_python_mib: 0.124
-  state_bytes_per_asset: 120
+  state_bytes_per_asset: 199
 dependencies: []                   # must be empty: dependencies ship in the image, never fetched
